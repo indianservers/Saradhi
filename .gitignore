@@ -30,3 +30,7 @@ database/backups/*
 *.tfvars
 .terraform/
 crash.log
+
+# Firebase environment-specific client configuration
+**/google-services.json
+**/GoogleService-Info.plist

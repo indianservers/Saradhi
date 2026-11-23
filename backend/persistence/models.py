@@ -3,7 +3,7 @@
 UUIDv4 is deliberate on Python 3.12; no unreliable emulated UUIDv7 generator.
 """
 
-from datetime import datetime, time
+from datetime import date, datetime, time
 from decimal import Decimal
 from uuid import UUID, uuid4
 
@@ -11,12 +11,14 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
     Identity,
     Index,
     Integer,
+    LargeBinary,
     Numeric,
     String,
     Text,
@@ -592,6 +594,7 @@ class Pilot(Record, Base):
     )
     user_id: Mapped[UUID] = fk("identity.users.id", unique=True)
     city_id: Mapped[UUID] = fk("geo.cities.id", index=True)
+    partner_details: Mapped[dict] = mapped_column(JSONB, default=dict, server_default="{}")
     verified: Mapped[bool] = mapped_column(Boolean, default=False)
     available: Mapped[bool] = mapped_column(Boolean, default=False)
     state: Mapped[str] = mapped_column(Text, default="offline", server_default="offline")
@@ -637,6 +640,9 @@ class LatestLocation(Record, Base):
         ),
         CheckConstraint("app_state IN ('foreground','background')", name="location_app_state"),
         {"schema": "fulfillment"},
+    )
+    location_source: Mapped[str] = mapped_column(
+        Text, default="device_gps", server_default="device_gps"
     )
     pilot_id: Mapped[UUID] = fk("fulfillment.pilot_profiles.id", unique=True)
     latitude: Mapped[Decimal] = mapped_column(Numeric(10, 7))
@@ -985,3 +991,99 @@ class VoiceSignal(Base):
     kind: Mapped[str] = mapped_column(Text)
     payload: Mapped[dict] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class PushDevice(Record, Base):
+    __tablename__ = "push_devices"
+    __table_args__ = (UniqueConstraint("token_hash"), {"schema": "engagement"})
+    user_id: Mapped[UUID] = fk("identity.users.id", index=True)
+    installation_id: Mapped[UUID] = mapped_column(index=True)
+    token_hash: Mapped[str] = mapped_column(Text)
+    encrypted_token: Mapped[str] = mapped_column(Text)
+    platform: Mapped[str] = mapped_column(Text)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
+class PushDispatch(Record, Base):
+    __tablename__ = "push_dispatches"
+    __table_args__ = (UniqueConstraint("notification_id", "device_id"), {"schema": "operations"})
+    notification_id: Mapped[UUID] = fk("operations.notification_jobs.id", index=True)
+    device_id: Mapped[UUID] = fk("engagement.push_devices.id", index=True)
+    status: Mapped[str] = mapped_column(Text, default="pending")
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    lease_id: Mapped[UUID | None] = mapped_column()
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    provider_reference: Mapped[str | None] = mapped_column(Text)
+    last_error_code: Mapped[str | None] = mapped_column(Text)
+
+
+class ComplianceCityPolicy(Record, Base):
+    __tablename__ = "compliance_city_policies"
+    __table_args__ = {"schema": "operations"}
+    city_id: Mapped[UUID] = fk("geo.cities.id", unique=True)
+    state_code: Mapped[str] = mapped_column(Text)
+    authority_code: Mapped[str] = mapped_column(Text)
+    additional_required: Mapped[dict] = mapped_column(JSONB, default=dict)
+    legal_review_reference: Mapped[str] = mapped_column(Text)
+    source_urls: Mapped[list] = mapped_column(JSONB)
+    effective_from: Mapped[date] = mapped_column(Date)
+    review_due_on: Mapped[date] = mapped_column(Date)
+    published: Mapped[bool] = mapped_column(Boolean, default=False)
+    revision: Mapped[int] = mapped_column(Integer, default=1)
+    reviewed_by: Mapped[UUID] = fk("identity.users.id")
+
+
+class ComplianceDossier(Record, Base):
+    __tablename__ = "compliance_dossiers"
+    __table_args__ = (
+        CheckConstraint("(pilot_id IS NOT NULL) <> (branch_id IS NOT NULL)", name="one_subject"),
+        {"schema": "operations"},
+    )
+    pilot_id: Mapped[UUID | None] = fk("fulfillment.pilot_profiles.id", unique=True)
+    branch_id: Mapped[UUID | None] = fk("merchant.merchant_branches.id", unique=True)
+    encrypted_values: Mapped[bytes] = mapped_column(LargeBinary)
+    status: Mapped[str] = mapped_column(Text, default="draft")
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    submitted_by: Mapped[UUID | None] = fk("identity.users.id")
+    approved_by: Mapped[UUID | None] = fk("identity.users.id")
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    policy_fingerprint: Mapped[str | None] = mapped_column(Text)
+    consent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    privacy_version: Mapped[str | None] = mapped_column(Text)
+    terms_version: Mapped[str | None] = mapped_column(Text)
+    review_reason: Mapped[str | None] = mapped_column(Text)
+
+
+class ComplianceDocument(Record, Base):
+    __tablename__ = "compliance_documents"
+    __table_args__ = {"schema": "operations"}
+    dossier_id: Mapped[UUID] = fk("operations.compliance_dossiers.id", index=True)
+    field_key: Mapped[str] = mapped_column(Text)
+    filename: Mapped[str] = mapped_column(Text)
+    content_type: Mapped[str] = mapped_column(Text)
+    sha256: Mapped[str] = mapped_column(Text)
+    encrypted_content: Mapped[bytes] = mapped_column(LargeBinary, deferred=True)
+    status: Mapped[str] = mapped_column(Text, default="pending")
+    current: Mapped[bool] = mapped_column(Boolean, default=True)
+    valid_from: Mapped[date | None] = mapped_column(Date)
+    expires_on: Mapped[date | None] = mapped_column(Date)
+    perpetual: Mapped[bool] = mapped_column(Boolean, default=False)
+    uploaded_by: Mapped[UUID] = fk("identity.users.id")
+    reviewed_by: Mapped[UUID | None] = fk("identity.users.id")
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    verification_method: Mapped[str | None] = mapped_column(Text)
+    verification_reference: Mapped[str | None] = mapped_column(Text)
+    review_reason: Mapped[str | None] = mapped_column(Text)
+
+
+class ComplianceReview(Record, Base):
+    __tablename__ = "compliance_reviews"
+    __table_args__ = {"schema": "operations"}
+    dossier_id: Mapped[UUID | None] = fk("operations.compliance_dossiers.id", index=True)
+    document_id: Mapped[UUID | None] = fk("operations.compliance_documents.id")
+    city_id: Mapped[UUID | None] = fk("geo.cities.id")
+    reviewer_id: Mapped[UUID] = fk("identity.users.id")
+    action: Mapped[str] = mapped_column(Text)
+    version: Mapped[int] = mapped_column(Integer)
+    reason: Mapped[str] = mapped_column(Text)

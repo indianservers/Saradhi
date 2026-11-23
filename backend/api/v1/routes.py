@@ -62,10 +62,10 @@ def decode_cursor(raw):
         raise BusinessError("invalid_cursor", "Invalid page cursor", 422) from exc
 
 
-async def page(db, model, predicates, out, cursor, limit):
-    rows, next_id = await Repository(db).page(
-        model, predicates, after=decode_cursor(cursor), limit=limit
-    )
+async def page(db, model, predicates, out, cursor, limit, *, recent=False):
+    repository = Repository(db)
+    paginate = repository.page_recent if recent else repository.page
+    rows, next_id = await paginate(model, predicates, after=decode_cursor(cursor), limit=limit)
     return {
         "items": [out.model_validate(row) for row in rows],
         "next_cursor": base64.urlsafe_b64encode(next_id.bytes).decode().rstrip("=")
@@ -748,6 +748,10 @@ async def review_branch(
         decision=body.decision,
         safe_reason=body.reason,
     )
+    if body.decision == "approved":
+        from backend.modules.compliance.service import ensure_approved
+
+        await ensure_approved(db, "restaurant", branch.id)
     previous = branch.status
     branch.status, branch.version = body.decision, branch.version + 1
     await audit(
@@ -793,6 +797,10 @@ async def merchant_availability(
         raise BusinessError("version_conflict", "Expected version does not match")
     if body.accepting_orders and branch.status != "approved":
         raise BusinessError("branch_not_approved", "Only an approved branch may accept orders", 409)
+    if body.accepting_orders:
+        from backend.modules.compliance.service import ensure_approved
+
+        await ensure_approved(db, "restaurant", branch.id)
     previous = branch.accepting_orders
     branch.accepting_orders = body.accepting_orders
     branch.version += 1
@@ -1156,7 +1164,7 @@ async def windows(branch_id: UUID, db: DB, cursor: str | None = None, limit: Lim
     return await page(
         db,
         m.Window,
-        [m.Window.branch_id == branch_id, m.Window.ends_at > now()],
+        [m.Window.branch_id == branch_id, m.Window.starts_at > now()],
         s.WindowOut,
         cursor,
         limit,
@@ -1496,7 +1504,13 @@ async def confirm(body: s.ConfirmIn, actor: Actor, request: Request, db: DB, ide
 @router.get("/orders", response_model=s.Page[s.OrderOut], tags=["Commerce"])
 async def orders(actor: Actor, db: DB, cursor: str | None = None, limit: Limit = 50):
     return await page(
-        db, m.Order, [m.Order.user_id == UUID(actor.subject)], s.OrderOut, cursor, limit
+        db,
+        m.Order,
+        [m.Order.user_id == UUID(actor.subject)],
+        s.OrderOut,
+        cursor,
+        limit,
+        recent=True,
     )
 
 
@@ -1505,6 +1519,45 @@ async def order(order_id: UUID, actor: Actor, db: DB):
     row = await Repository(db).require(m.Order, order_id)
     owned(actor, row.user_id)
     return row
+
+
+@router.get(
+    "/orders/{order_id}/items",
+    response_model=s.Page[s.CustomerOrderItemOut],
+    tags=["Commerce"],
+)
+async def customer_order_items(
+    order_id: UUID, actor: Actor, db: DB, cursor: str | None = None, limit: Limit = 50
+):
+    parent = await Repository(db).require(m.Order, order_id)
+    owned(actor, parent.user_id)
+    children = select(m.MerchantOrder.id).where(m.MerchantOrder.order_id == parent.id)
+    rows, next_id = await Repository(db).page(
+        m.OrderItem,
+        [m.OrderItem.merchant_order_id.in_(children)],
+        after=decode_cursor(cursor),
+        limit=limit,
+    )
+    return {
+        "items": [
+            s.CustomerOrderItemOut(
+                id=item.id,
+                product_name=item.product_name,
+                variant_name=item.variant_name,
+                quantity=item.quantity,
+                unit=item.unit,
+                unit_price=item.unit_price,
+                total=item.total,
+                currency=parent.currency,
+                preparation_notes=(item.snapshot or {}).get("preparation_notes", ""),
+                addons=(item.snapshot or {}).get("addons", []),
+            )
+            for item in rows
+        ],
+        "next_cursor": base64.urlsafe_b64encode(next_id.bytes).decode().rstrip("=")
+        if next_id
+        else None,
+    }
 
 
 @router.get(
@@ -1598,7 +1651,7 @@ async def submit_order_item_review(
         )
     )
     if existing:
-        if existing.rating == body.rating:
+        if existing.rating == body.rating and existing.body == body.body:
             return existing
         raise BusinessError("review_already_submitted", "This item has already been rated", 409)
     branch = await Repository(db).require(m.Branch, child.branch_id)
@@ -1608,7 +1661,7 @@ async def submit_order_item_review(
         user_id=UUID(actor.subject),
         order_item_id=item.id,
         rating=body.rating,
-        body="",
+        body=body.body,
         moderation_status="published",
     )
     await audit(
@@ -1714,7 +1767,7 @@ async def merchant_order_queue(
     limit: Limit = 50,
 ):
     await branch_scope(db, actor, branch_id, "merchant.write")
-    children, next_id = await Repository(db).page(
+    children, next_id = await Repository(db).page_recent(
         m.MerchantOrder,
         [m.MerchantOrder.branch_id == branch_id],
         after=decode_cursor(cursor),
@@ -2049,10 +2102,22 @@ async def pilot(body: s.PilotIn, actor: Actor, db: DB):
     return await add(db, m.Pilot, user_id=UUID(actor.subject), city_id=body.city_id)
 
 
+@router.get("/pilots/{pilot_id}/profile", tags=["Fulfillment"])
+async def review_partner_profile(pilot_id: UUID, actor: Actor, db: DB):
+    await scoped(db, actor, "pilot.verify")
+    pilot = await Repository(db).require(m.Pilot, pilot_id)
+    return {
+        "id": pilot.id,
+        "verified": pilot.verified,
+        "partner_details": pilot.partner_details or {},
+    }
+
+
 @router.post("/pilots/{pilot_id}/verify", response_model=s.IdOut, tags=["Fulfillment"])
 async def verify_pilot(pilot_id: UUID, actor: Actor, db: DB):
     await scoped(db, actor, "pilot.verify")
     pilot = await Repository(db).require(m.Pilot, pilot_id, lock=True)
+    await check_partner_compliance(db, pilot)
     pilot.verified = True
     return pilot
 
@@ -2066,6 +2131,7 @@ async def availability(pilot_id: UUID, body: s.AvailableIn, actor: Actor, db: DB
     if pilot.state == "suspended":
         raise BusinessError("pilot_unavailable", "Suspended pilots cannot change availability", 403)
     if body.available:
+        await check_partner_compliance(db, pilot)
         Incident = F["operations.operational_incidents"]
         unresolved_safety_report = await db.scalar(
             select(Incident.id)
@@ -2127,6 +2193,7 @@ async def my_availability(body: s.PilotAvailabilityIn, actor: Actor, db: DB):
             "pilot_unavailable", "Pilot is not eligible to change availability", 403
         )
     if body.state == "online_available":
+        await check_partner_compliance(db, pilot)
         Incident = F["operations.operational_incidents"]
         unresolved_safety_report = await db.scalar(
             select(Incident.id)
@@ -2182,6 +2249,56 @@ async def my_availability(body: s.PilotAvailabilityIn, actor: Actor, db: DB):
     return pilot
 
 
+async def check_partner_compliance(db, pilot):
+    from backend.modules.compliance.service import ensure_approved, readiness
+
+    result = await readiness(db, "partner", pilot.id)
+    if result["applicable"]:
+        await ensure_approved(db, "partner", pilot.id)
+    else:
+        require_partner_insurance(pilot)
+
+
+def require_partner_insurance(pilot):
+    details = pilot.partner_details or {}
+    today = now().date().isoformat()
+    if not details or not (
+        details.get("policy_starts_on", "9999") <= today <= details.get("policy_expires_on", "0000")
+    ):
+        raise BusinessError(
+            "accident_insurance_required",
+            "An active accidental insurance policy and complete partner profile are required",
+            403,
+        )
+
+
+@router.put("/pilots/me/profile", tags=["Fulfillment"])
+async def update_partner_profile(body: s.PartnerProfileIn, actor: Actor, db: DB):
+    pilot = await db.scalar(
+        select(m.Pilot).where(m.Pilot.user_id == UUID(actor.subject)).with_for_update()
+    )
+    if not pilot:
+        raise BusinessError("pilot_profile_required", "Create a pilot profile first", 403)
+    city = await db.get(m.City, pilot.city_id)
+    country = await db.get(m.Country, city.country_id)
+    if country.code == "IN":
+        raise BusinessError(
+            "profile_workflow_replaced",
+            "Use /compliance/partner/me/data and private document uploads",
+            410,
+        )
+    if pilot.state in ("assigned", "offer_pending"):
+        raise BusinessError(
+            "pilot_busy", "Finish active work before changing identity details", 409
+        )
+    pilot.partner_details = body.model_dump(mode="json")
+    pilot.verified = False
+    pilot.available = False
+    if pilot.state != "suspended":
+        pilot.state = "offline"
+    return {"status": "pending_review"}
+
+
 @router.get("/pilots/me", tags=["Fulfillment"])
 async def my_pilot_profile(actor: Actor, db: DB):
     pilot = await db.scalar(select(m.Pilot).where(m.Pilot.user_id == UUID(actor.subject)))
@@ -2194,6 +2311,7 @@ async def my_pilot_profile(actor: Actor, db: DB):
         "state": pilot.state,
         "available": pilot.available,
         "vehicle_type": pilot.vehicle_type,
+        "partner_details": pilot.partner_details or {},
         "max_active_tasks": pilot.max_active_tasks,
         "location_consent": pilot.location_consent_at is not None,
     }
@@ -2611,6 +2729,40 @@ async def my_pilot_incidents(actor: Actor, db: DB, limit: Limit = 50):
     }
 
 
+@router.get("/pilots/me/complaints", tags=["Fulfillment"])
+async def my_pilot_complaints(actor: Actor, db: DB, limit: Limit = 50):
+    pilot = await db.scalar(select(m.Pilot).where(m.Pilot.user_id == UUID(actor.subject)))
+    if not pilot:
+        raise BusinessError("pilot_profile_required", "Create a pilot profile first", 403)
+    Incident = F["operations.operational_incidents"]
+    rows = (
+        await db.scalars(
+            select(Incident)
+            .where(
+                Incident.pilot_id == pilot.id,
+            )
+            .order_by(Incident.created_at.desc(), Incident.id.desc())
+            .limit(limit)
+        )
+    ).all()
+    return {
+        "items": [
+            {
+                "id": row.id,
+                "delivery_task_id": row.delivery_task_id,
+                "category": row.category,
+                "severity": row.severity,
+                "status": row.status,
+                "safety_emergency": row.safety_emergency,
+                "summary": row.summary,
+                "resolution_summary": row.resolution_summary,
+                "created_at": row.created_at,
+            }
+            for row in rows
+        ]
+    }
+
+
 @router.post("/pilots/me/location-consent", tags=["Fulfillment"])
 async def pilot_location_consent(body: s.LocationConsentIn, actor: Actor, request: Request, db: DB):
     pilot = await db.scalar(
@@ -2752,6 +2904,7 @@ async def order_tracking(order_id: UUID, actor: Actor, request: Request, db: DB)
                 "longitude": str(latest.longitude),
                 "observed_at": latest.observed_at,
                 "accuracy_m": str(latest.accuracy_m),
+                "source": latest.location_source,
                 "valid_until": latest.observed_at
                 + timedelta(seconds=request.app.state.settings.pilot_location_fresh_seconds),
             }
@@ -2759,6 +2912,7 @@ async def order_tracking(order_id: UUID, actor: Actor, request: Request, db: DB)
             {
                 "delivery_id": str(task.id),
                 "merchant_order_id": str(child.id),
+                "merchant_status": child.status,
                 "status": task.status,
                 "version": task.version,
                 "delivery_method": unit.delivery_method,
@@ -2769,7 +2923,7 @@ async def order_tracking(order_id: UUID, actor: Actor, request: Request, db: DB)
 
 
 @router.get("/deliveries/{delivery_id}", tags=["Tracking"])
-async def delivery_snapshot(delivery_id: UUID, actor: Actor, db: DB):
+async def delivery_snapshot(delivery_id: UUID, actor: Actor, db: DB, request: Request):
     task, unit, child, branch = await logistics.task_context(db, delivery_id)
     order = await Repository(db).require(m.Order, child.order_id)
     pilot = await db.scalar(select(m.Pilot).where(m.Pilot.user_id == UUID(actor.subject)))
@@ -2787,8 +2941,35 @@ async def delivery_snapshot(delivery_id: UUID, actor: Actor, db: DB):
     allowed = order.user_id == UUID(actor.subject) or assigned_to_actor
     if not allowed:
         await branch_scope(db, actor, branch.id, "dispatch.write")
+    live_location = None
+    if task.status in {"assigned", "picked_up"}:
+        latest = await db.scalar(
+            select(m.LatestLocation)
+            .join(m.Pilot, m.LatestLocation.pilot_id == m.Pilot.id)
+            .join(m.Assignment, m.Assignment.pilot_id == m.Pilot.id)
+            .where(
+                m.Assignment.task_id == task.id,
+                m.Assignment.status.in_(["accepted", "picked_up"]),
+                m.Pilot.location_consent_at.is_not(None),
+                m.LatestLocation.observed_at
+                >= now()
+                - timedelta(seconds=request.app.state.settings.pilot_location_fresh_seconds),
+            )
+        )
+        if latest:
+            live_location = {
+                "latitude": str(latest.latitude),
+                "longitude": str(latest.longitude),
+                "observed_at": latest.observed_at,
+                "source": latest.location_source,
+                "valid_until": latest.observed_at
+                + timedelta(seconds=request.app.state.settings.pilot_location_fresh_seconds),
+            }
     return {
         "delivery_id": str(task.id),
+        "merchant_status": child.status,
+        "pilot_location": live_location,
+        "generated_at": now(),
         "status": task.status,
         "version": task.version,
         "merchant_order_id": str(child.id),
@@ -2834,7 +3015,7 @@ async def delivery_timeline(delivery_id: UUID, actor: Actor, db: DB):
 @router.get("/deliveries/{delivery_id}/eta", tags=["Tracking"])
 async def delivery_eta(delivery_id: UUID, actor: Actor, request: Request, db: DB):
     task, unit, child, branch = await logistics.task_context(db, delivery_id)
-    await delivery_snapshot(delivery_id, actor, db)
+    await delivery_snapshot(delivery_id, actor, db, request)
     return await eta_engine.estimate(
         db,
         task,
@@ -3053,10 +3234,34 @@ async def city_dispatch(
             .join(m.Branch)
             .where(m.Branch.city_id == city_id, m.DeliveryTask.status == status)
         )
+    contexts = {}
+    if tasks:
+        rows = (
+            await db.execute(
+                select(m.DeliveryTask.id, m.FulfillmentUnit, m.MerchantOrder, m.Branch.name)
+                .join(m.FulfillmentUnit, m.DeliveryTask.fulfillment_unit_id == m.FulfillmentUnit.id)
+                .join(m.MerchantOrder, m.FulfillmentUnit.merchant_order_id == m.MerchantOrder.id)
+                .join(m.Branch, m.MerchantOrder.branch_id == m.Branch.id)
+                .where(m.DeliveryTask.id.in_([task.id for task in tasks]))
+            )
+        ).all()
+        contexts = {task_id: (unit, child, name) for task_id, unit, child, name in rows}
     return {
         "city_id": city_id,
         "counts": counts,
-        "tasks": [{"id": row.id, "status": row.status, "version": row.version} for row in tasks],
+        "tasks": [
+            {
+                "id": row.id,
+                "status": row.status,
+                "version": row.version,
+                "order_id": contexts[row.id][1].order_id,
+                "merchant_order_id": contexts[row.id][1].id,
+                "merchant_status": contexts[row.id][1].status,
+                "merchant_name": contexts[row.id][2],
+                "delivery_method": contexts[row.id][0].delivery_method,
+            }
+            for row in tasks
+        ],
         "next_cursor": base64.urlsafe_b64encode(next_id.bytes).decode().rstrip("=")
         if next_id
         else None,
@@ -4785,10 +4990,60 @@ async def cancel_order(order_id: UUID, body: s.VersionIn, actor: Actor, request:
     )
 
 
-@router.get("/notifications", response_model=s.Page[s.StateOut], tags=["Operations"])
-async def notifications(actor: Actor, db: DB, cursor: str | None = None, limit: Limit = 50):
+@router.get("/notifications", tags=["Notifications"])
+async def notifications(
+    actor: Actor,
+    db: DB,
+    cursor: str | None = None,
+    limit: Limit = 50,
+    category: str | None = Query(default=None, pattern="^(offers|greetings|transactional)$"),
+):
     model = F["operations.notification_jobs"]
-    return await page(db, model, [model.user_id == UUID(actor.subject)], s.StateOut, cursor, limit)
+    predicates = [
+        model.user_id == UUID(actor.subject),
+        model.channel == "in_app",
+        model.status == "available",
+        model.available_at <= now(),
+    ]
+    counts = (
+        await db.execute(
+            select(model.category, func.count())
+            .where(*predicates, model.read_at.is_(None))
+            .group_by(model.category)
+        )
+    ).all()
+    if category:
+        predicates.append(model.category == category)
+    stmt = select(model).where(*predicates)
+    if cursor:
+        anchor = await db.scalar(
+            select(model).where(model.id == decode_cursor(cursor), *predicates)
+        )
+        if not anchor:
+            raise BusinessError("invalid_cursor", "Notification cursor is invalid", 422)
+        stmt = stmt.where(tuple_(model.created_at, model.id) < tuple_(anchor.created_at, anchor.id))
+    rows = (
+        await db.scalars(stmt.order_by(model.created_at.desc(), model.id.desc()).limit(limit + 1))
+    ).all()
+    shown = rows[:limit]
+    return {
+        "items": [
+            {
+                "id": r.id,
+                "category": r.category,
+                "title": r.title,
+                "body": r.body,
+                "status": r.status,
+                "read_at": r.read_at,
+                "created_at": r.created_at,
+            }
+            for r in shown
+        ],
+        "unread_counts": dict(counts),
+        "next_cursor": base64.urlsafe_b64encode(shown[-1].id.bytes).decode().rstrip("=")
+        if len(rows) > limit
+        else None,
+    }
 
 
 def _bulk_job_out(job):
@@ -5989,3 +6244,224 @@ async def preview_customer_segment(
         version=1,
     )
     return result
+
+
+@router.get("/merchants/branches/{branch_id}/reviews", tags=["Customer feedback"])
+async def restaurant_reviews(
+    branch_id: UUID, actor: Actor, db: DB, cursor: str | None = None, limit: Limit = 25
+):
+    reviews = F["engagement.reviews"]
+    stmt = (
+        select(reviews, m.OrderItem.product_name)
+        .join(m.OrderItem, m.OrderItem.id == reviews.order_item_id)
+        .join(m.MerchantOrder, m.MerchantOrder.id == m.OrderItem.merchant_order_id)
+        .join(m.FulfillmentUnit, m.FulfillmentUnit.id == m.OrderItem.fulfillment_unit_id)
+        .where(
+            m.MerchantOrder.branch_id == branch_id,
+            m.FulfillmentUnit.status == "delivered",
+            reviews.moderation_status == "published",
+        )
+    )
+    # Compute the aggregate from the same verified-purchase population as the list.
+    population = stmt.with_only_columns(reviews.rating).subquery()
+    average, count = (
+        await db.execute(
+            select(func.avg(population.c.rating), func.count()).select_from(population)
+        )
+    ).one()
+    if cursor:
+        anchor = (
+            await db.execute(
+                stmt.with_only_columns(reviews.created_at, reviews.id).where(
+                    reviews.id == decode_cursor(cursor)
+                )
+            )
+        ).first()
+        if not anchor:
+            raise BusinessError("invalid_cursor", "Review cursor is invalid", 422)
+        stmt = stmt.where(tuple_(reviews.created_at, reviews.id) < tuple_(*anchor))
+    rows = (
+        await db.execute(
+            stmt.order_by(reviews.created_at.desc(), reviews.id.desc()).limit(limit + 1)
+        )
+    ).all()
+    shown = rows[:limit]
+    return {
+        "average_rating": average,
+        "review_count": count,
+        "items": [
+            {
+                "id": row.id,
+                "rating": row.rating,
+                "body": row.body,
+                "product_name": name,
+                "verified_purchase": True,
+                "created_at": row.created_at,
+            }
+            for row, name in shown
+        ],
+        "next_cursor": base64.urlsafe_b64encode(shown[-1][0].id.bytes).decode().rstrip("=")
+        if len(rows) > limit
+        else None,
+    }
+
+
+def delivery_feedback_query():
+    return (
+        select(m.Assignment, m.Order)
+        .join(m.DeliveryTask, m.DeliveryTask.id == m.Assignment.task_id)
+        .join(m.FulfillmentUnit, m.FulfillmentUnit.id == m.DeliveryTask.fulfillment_unit_id)
+        .join(m.MerchantOrder, m.MerchantOrder.id == m.FulfillmentUnit.merchant_order_id)
+        .join(m.Order, m.Order.id == m.MerchantOrder.order_id)
+        .where(m.Assignment.status == "completed", m.DeliveryTask.status == "delivered")
+    )
+
+
+@router.get("/orders/{order_id}/reviewable-deliveries", tags=["Customer feedback"])
+async def reviewable_deliveries(order_id: UUID, actor: Actor, db: DB):
+    order = await Repository(db).require(m.Order, order_id)
+    owned(actor, order.user_id)
+    Review = F["engagement.pilot_reviews"]
+    rows = (
+        await db.execute(
+            delivery_feedback_query()
+            .add_columns(Review.rating)
+            .outerjoin(Review, Review.assignment_id == m.Assignment.id)
+            .where(m.Order.id == order_id)
+            .order_by(m.Assignment.id)
+        )
+    ).all()
+    return {"items": [{"id": assignment.id, "rating": rating} for assignment, _, rating in rows]}
+
+
+@router.post("/deliveries/{assignment_id}/review", status_code=201, tags=["Customer feedback"])
+async def submit_delivery_review(
+    assignment_id: UUID, body: s.CustomerProductRatingIn, actor: Actor, request: Request, db: DB
+):
+    await actor_budget(request, actor, "customer-delivery-review", 20)
+    row = (
+        await db.execute(
+            delivery_feedback_query()
+            .where(m.Assignment.id == assignment_id)
+            .with_for_update(of=m.Assignment)
+        )
+    ).first()
+    if not row:
+        raise BusinessError(
+            "review_requires_delivery", "Only completed deliveries can be rated", 409
+        )
+    assignment, order = row
+    owned(actor, order.user_id)
+    Review = F["engagement.pilot_reviews"]
+    existing = await db.scalar(select(Review).where(Review.assignment_id == assignment.id))
+    if existing:
+        if existing.rating != body.rating or existing.body != body.body:
+            raise BusinessError("review_already_submitted", "Delivery already rated", 409)
+        return {"id": existing.id, "rating": existing.rating}
+    review = await add(
+        db,
+        Review,
+        assignment_id=assignment.id,
+        user_id=UUID(actor.subject),
+        rating=body.rating,
+        body=body.body,
+    )
+    return {"id": review.id, "rating": review.rating}
+
+
+@router.get("/pilots/me/ratings", tags=["Customer feedback"])
+async def partner_ratings(actor: Actor, db: DB, limit: Limit = 25):
+    pilot = await db.scalar(select(m.Pilot).where(m.Pilot.user_id == UUID(actor.subject)))
+    if not pilot:
+        raise BusinessError("pilot_profile_required", "Create a partner profile first", 403)
+    Review = F["engagement.pilot_reviews"]
+    stmt = (
+        select(Review)
+        .join(m.Assignment, m.Assignment.id == Review.assignment_id)
+        .where(m.Assignment.pilot_id == pilot.id)
+    )
+    population = stmt.with_only_columns(Review.rating).subquery()
+    average, count = (
+        await db.execute(
+            select(func.avg(population.c.rating), func.count()).select_from(population)
+        )
+    ).one()
+    rows = (
+        await db.scalars(stmt.order_by(Review.created_at.desc(), Review.id.desc()).limit(limit))
+    ).all()
+    return {
+        "average_rating": average,
+        "review_count": count,
+        "items": [
+            {"id": r.id, "rating": r.rating, "body": r.body, "created_at": r.created_at}
+            for r in rows
+        ],
+    }
+
+
+@router.post("/notifications/{notification_id}/read", tags=["Notifications"])
+async def read_notification(notification_id: UUID, actor: Actor, db: DB):
+    model = F["operations.notification_jobs"]
+    row = await db.scalar(
+        select(model).where(model.id == notification_id, model.user_id == UUID(actor.subject))
+    )
+    if not row:
+        raise BusinessError("not_found", "Notification not found", 404)
+    row.read_at = row.read_at or now()
+    return {"id": row.id, "read_at": row.read_at}
+
+
+@router.post(
+    "/admin/customers/{customer_id}/notifications", status_code=201, tags=["Notifications"]
+)
+async def send_customer_notification(
+    customer_id: UUID, body: s.NotificationIn, actor: Actor, request: Request, db: DB
+):
+    _, global_access, _, _ = await _admin_customer_scope(db, actor, customer_id)
+    if not global_access:
+        raise BusinessError(
+            "forbidden", "Platform administration is required to send notifications", 403
+        )
+    await actor_budget(request, actor, "send-customer-notification", 30)
+    row = await add(
+        db,
+        F["operations.notification_jobs"],
+        user_id=customer_id,
+        channel="in_app",
+        status="available",
+        available_at=now(),
+        **body.model_dump(),
+    )
+    return {"id": row.id}
+
+
+@router.put("/push/devices", tags=["Notifications"])
+async def register_push_device(body: s.PushDeviceIn, actor: Actor, request: Request, db: DB):
+    from backend.application.push_notifications import register_device
+
+    settings = request.app.state.settings
+    if not settings.push_enabled:
+        raise BusinessError("push_not_configured", "Push delivery is not configured yet", 503)
+    await actor_budget(request, actor, "push-device-register", 30)
+    device_id = await register_device(db, UUID(actor.subject), body, settings)
+    return {"id": device_id, "status": "registered"}
+
+
+@router.delete("/push/devices/{installation_id}", status_code=204, tags=["Notifications"])
+async def remove_push_device(installation_id: UUID, actor: Actor, db: DB):
+    from sqlalchemy import update
+
+    await db.execute(
+        update(m.PushDevice)
+        .where(
+            m.PushDevice.user_id == UUID(actor.subject),
+            m.PushDevice.installation_id == installation_id,
+        )
+        .values(enabled=False)
+    )
+    return Response(status_code=204)
+
+
+@router.get("/push/status", tags=["Notifications"])
+async def push_delivery_status(actor: Actor, request: Request):
+    return {"configured": request.app.state.settings.push_enabled}

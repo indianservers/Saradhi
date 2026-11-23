@@ -19,6 +19,10 @@ async def startup(ctx):
     configure_logging()
     await ctx["redis"].ping()
     settings = get_settings()
+    ctx["settings"] = settings
+    from backend.integrations.push.fcm import FcmSender
+
+    ctx["push_sender"] = FcmSender(settings) if settings.push_enabled else None
     ctx["database_engine"] = create_database(settings)
     ctx["sessions"] = async_sessionmaker(ctx["database_engine"], expire_on_commit=False)
 
@@ -40,6 +44,9 @@ async def expire_dispatch_offers(ctx):
 
 async def run_bounded_maintenance(ctx):
     async with ctx["sessions"].begin() as session:
+        from backend.modules.compliance.service import revalidate_active
+
+        await revalidate_active(session)
         expired = await maintenance.expire_reservations(session, limit=100)
         pruned = await maintenance.prune_ephemeral(session, limit=1000)
         return {"expired_reservations": expired, "pruned": pruned}
@@ -50,15 +57,27 @@ async def expand_recurring_schedules(ctx):
         return await recurring.expand_active_plans(session, limit=100, horizon_days=14)
 
 
+async def process_notifications(ctx):
+    from backend.application.push_notifications import dispatch
+    from backend.workers.database_worker import internal_notifications
+
+    async with ctx["sessions"].begin() as session:
+        count = await internal_notifications(session)
+    push = await dispatch(ctx["sessions"], ctx["push_sender"], ctx["settings"], limit=2)
+    return {"in_app_handoffs": count, "push": push}
+
+
 class WorkerSettings:
     functions = [
         demonstration,
+        process_notifications,
         relay_outbox,
         expire_dispatch_offers,
         run_bounded_maintenance,
         expand_recurring_schedules,
     ]
     cron_jobs = [
+        cron(process_notifications, second=set(range(0, 60, 5)), run_at_startup=True, timeout=60),
         cron(relay_outbox, second=set(range(60)), run_at_startup=True),
         cron(expire_dispatch_offers, second=set(range(0, 60, 5)), run_at_startup=True),
         cron(run_bounded_maintenance, second={0}, run_at_startup=True),

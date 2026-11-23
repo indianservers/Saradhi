@@ -68,5 +68,7 @@
 	</array>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Use your microphone for calls about your active Quickbuddy delivery.</string>
+	<key>UIBackgroundModes</key>
+	<array><string>remote-notification</string></array>
 </dict>
 </plist>

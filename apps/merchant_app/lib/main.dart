@@ -2,11 +2,31 @@ import 'dart:async';
 import 'dart:math';
 
 import 'package:dio/dio.dart';
+import 'package:flutter_compliance/flutter_compliance.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/semantics.dart' show SemanticsHandle;
 import 'package:flutter_core/flutter_core.dart';
 import 'package:flutter_design_system/flutter_design_system.dart';
 import 'package:flutter_networking/flutter_networking.dart';
 import 'package:go_router/go_router.dart';
+
+// Pop resolves before the reverse transition unmounts the dialog fields.
+// Retain controllers until the route has removed its overlay entries.
+Future<T?> _showCompletedDialog<T>({
+  required BuildContext context,
+  required WidgetBuilder builder,
+}) async {
+  final navigator = Navigator.of(context, rootNavigator: true);
+  final route = DialogRoute<T>(
+    context: context,
+    builder: builder,
+    themes: InheritedTheme.capture(from: context, to: navigator.context),
+  );
+  final result = await navigator.push<T>(route);
+  await route.completed;
+  return result;
+}
 
 final tokenStore = SecureTokenStore();
 final transportProvider = Provider((ref) => createTransport(tokenStore));
@@ -36,15 +56,32 @@ final router = GoRouter(
   ],
 );
 
-void main() => runApp(ProviderScope(child: QuickbuddyApp(
+SemanticsHandle? webSemantics;
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  if (kIsWeb) webSemantics = WidgetsBinding.instance.ensureSemantics();
+  runApp(ProviderScope(child: QuickbuddyApp(
   title: 'Quickbuddy Restaurant Partner',
   theme: quickbuddyTheme().copyWith(scaffoldBackgroundColor: const Color(0xFFFAFAFC)),
   router: router,
 )));
+}
 
 List<Map<String, dynamic>> _rows(dynamic response) {
   final items = response is Map ? response['items'] : null;
   return items is List ? items.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList() : [];
+}
+
+List<Map<String, dynamic>> _orderRows(dynamic response) {
+  final rows = _rows(response);
+  final epoch = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+  rows.sort((a, b) {
+    final left = DateTime.tryParse('${a['created_at']}') ?? epoch;
+    final right = DateTime.tryParse('${b['created_at']}') ?? epoch;
+    final byTime = right.compareTo(left);
+    return byTime == 0 ? '${b['id']}'.compareTo('${a['id']}') : byTime;
+  });
+  return rows;
 }
 
 T? _firstOrNull<T>(Iterable<T> values) {
@@ -219,7 +256,7 @@ class _MerchantOnboardingScreenState extends ConsumerState<MerchantOnboardingScr
   @override
   Widget build(BuildContext context) => ListView(padding: const EdgeInsets.all(18), children: [
     const _Header('Partner onboarding', 'Create organization, brand and a branch submission'),
-    const QbPreviewNotice(message: 'This API captures only the initial organization/brand/branch records. KYC, tax/FSSAI documents, banking, operating hours, images and secure uploads are not implemented by the shared backend.'),
+    const QbPreviewNotice(message: 'Create your branch, then open Settings > Compliance and document verification to submit identity, food authorisations, local permissions and settlement details. The same common information catalog applies to every branch.'),
     const SizedBox(height: 12),
     if (loading) const Center(child: CircularProgressIndicator()) else Form(key: form, child: Column(children: [
       if (branches.isNotEmpty) SwitchListTile(title: const Text('Create a new organization'), value: createOrganization, onChanged: (v) => setState(() => createOrganization = v)),
@@ -266,7 +303,7 @@ class _MerchantDashboardScreenState extends ConsumerState<MerchantDashboardScree
   Future<void> _refreshQueue() async {
     final branch = selectedBranchStore.value;
     if (branch == null) return;
-    try { final rows = _rows((await ref.read(transportProvider).get('/api/v1/merchant/branches/${branch['id']}/orders?limit=100')).data); if (mounted) setState(() { queue = rows; error = null; }); }
+    try { final rows = _orderRows((await ref.read(transportProvider).get('/api/v1/merchant/branches/${branch['id']}/orders?limit=100')).data); if (mounted) setState(() { queue = rows; error = null; }); }
     catch (e) { if (mounted) setState(() => error = _error(e)); }
   }
   Future<void> _selectBranch(Map<String, dynamic> value) async {
@@ -292,7 +329,8 @@ class _MerchantDashboardScreenState extends ConsumerState<MerchantDashboardScree
   @override
   Widget build(BuildContext context) {
     final branch = selectedBranchStore.value;
-    final active = queue.where((o) => const {'pending', 'accepted', 'preparing', 'ready'}.contains(o['status'])).length;
+    final activeQueue = queue.where((o) => const {'pending', 'accepted', 'preparing', 'ready'}.contains(o['status'])).toList();
+    final active = activeQueue.length;
     final preparing = queue.where((o) => o['status'] == 'preparing').length;
     final ready = queue.where((o) => o['status'] == 'ready').length;
     return RefreshIndicator(onRefresh: _load, child: ListView(padding: const EdgeInsets.fromLTRB(16, 12, 16, 22), children: [
@@ -309,7 +347,7 @@ class _MerchantDashboardScreenState extends ConsumerState<MerchantDashboardScree
         const SizedBox(height: 14),
         Row(children: [const Expanded(child: _Section('Incoming order queue')), TextButton(onPressed: _refreshQueue, child: const Text('Refresh'))]),
         if (error != null) _Notice('Could not refresh order queue: $error', action: TextButton(onPressed: _refreshQueue, child: const Text('Retry'))),
-        if (queue.isEmpty) const _Notice('No orders are currently assigned to this branch.') else ...queue.take(4).map((o) => _QueueCard(order: o, compact: true, onTap: () => context.push('/orders/${o['id']}'))),
+        if (activeQueue.isEmpty) const _Notice('No active orders are waiting at this branch.') else ...activeQueue.take(4).map((o) => _QueueCard(order: o, compact: true, onTap: () => context.push('/orders/${o['id']}'))),
         QbPrimaryButton(label: 'Open live orders', icon: Icons.receipt_long, onPressed: () => context.go('/orders')),
         Row(children: [Expanded(child: _ActionTile('Kitchen display', Icons.soup_kitchen_outlined, () => context.go('/kitchen'))), const SizedBox(width: 8), Expanded(child: _ActionTile('Inventory', Icons.inventory_2_outlined, () => context.go('/inventory')))]),
         Row(children: [Expanded(child: _ActionTile('Menu', Icons.restaurant_menu, () => context.go('/menu'))), const SizedBox(width: 8), Expanded(child: _ActionTile('Settlements', Icons.account_balance_wallet_outlined, () => context.go('/settlements')))]),
@@ -336,7 +374,7 @@ class _MerchantOrdersScreenState extends ConsumerState<MerchantOrdersScreen> {
     final branch = selectedBranchStore.value;
     if (branch == null) { if (mounted) setState(() { loading = false; error = 'Choose an authorized branch on the dashboard.'; }); return; }
     if (!silent && mounted) setState(() => loading = true);
-    try { final r = await ref.read(transportProvider).get('/api/v1/merchant/branches/${branch['id']}/orders?limit=100'); if (mounted) setState(() { orders = _rows(r.data); error = null; loading = false; }); }
+    try { final r = await ref.read(transportProvider).get('/api/v1/merchant/branches/${branch['id']}/orders?limit=100'); if (mounted) setState(() { orders = _orderRows(r.data); error = null; loading = false; }); }
     catch (e) { if (mounted) setState(() { error = _error(e); loading = false; }); }
   }
   @override Widget build(BuildContext context) {
@@ -379,14 +417,23 @@ class _MerchantOrderScreenState extends ConsumerState<MerchantOrderScreen> {
   Map<String, dynamic>? order;
   bool loading = true, busy = false;
   String? error;
-  @override void initState() { super.initState(); _load(); }
+  Timer? timer;
+  int loadVersion = 0;
+  @override void initState() { super.initState(); _load(); timer = Timer.periodic(const Duration(seconds: 12), (_) => _load()); }
+  @override void dispose() { timer?.cancel(); super.dispose(); }
+  @override void didUpdateWidget(covariant MerchantOrderScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.id != widget.id) { order = null; loading = true; error = null; _load(); }
+  }
   Future<void> _load() async {
+    final requestedOrder = widget.id;
+    final version = ++loadVersion;
     final branch = selectedBranchStore.value;
     if (branch == null) { if (mounted) setState(() { loading = false; error = 'Select a branch first.'; }); return; }
     try {
       final match = Map<String, dynamic>.from((await ref.read(transportProvider).get('/api/v1/merchant/branches/${branch['id']}/orders/${widget.id}')).data);
-      if (mounted) setState(() { order = match; loading = false; error = null; });
-    } catch (e) { if (mounted) setState(() { loading = false; error = _error(e); }); }
+      if (mounted && widget.id == requestedOrder && version == loadVersion) setState(() { order = match; loading = false; error = null; });
+    } catch (e) { if (mounted && widget.id == requestedOrder && version == loadVersion) setState(() { loading = false; error = _error(e); }); }
   }
   Future<void> _transition(String target) async {
     final current = order;
@@ -405,8 +452,10 @@ class _MerchantOrderScreenState extends ConsumerState<MerchantOrderScreen> {
     final status = o?['status'];
     return ListView(padding: const EdgeInsets.all(16), children: [
       _Header('Order details', 'Merchant order status is controlled by the backend'),
+      TextButton.icon(onPressed: _load, icon: const Icon(Icons.refresh), label: const Text('Refresh order')),
       if (loading) const Center(child: CircularProgressIndicator()) else if (error != null) _Notice(error!, action: TextButton(onPressed: _load, child: const Text('Retry'))) else if (o != null) ...[
         _QueueCard(order: o, onTap: () {},),
+        if (o['order_id'] != null) Padding(padding: const EdgeInsets.all(12), child: SelectableText('Customer order ${o['order_id']}', style: const TextStyle(fontSize: 12))),
         if (o['customer'] is Map) ListTile(leading: const Icon(Icons.person_outline), title: Text('${o['customer']['display_name']}'), subtitle: const Text('Customer for this order')),
         if (o['fulfillment'] is List) ...(o['fulfillment'] as List).whereType<Map>().where((u) => u['address'] is Map).map((u) => ListTile(leading: const Icon(Icons.location_on_outlined), title: Text('${u['address']['address_text']}'), subtitle: const Text('Delivery destination'))),
         const _Section('Items'),
@@ -472,7 +521,7 @@ class _KitchenScreenState extends ConsumerState<KitchenScreen> {
   Future<void> _addStation() async {
     final name = TextEditingController();
     bool packing = false;
-    final values = await showDialog<Map<String, dynamic>>(context: context, builder: (ctx) => StatefulBuilder(builder: (ctx, setDialog) => AlertDialog(
+    final values = await _showCompletedDialog<Map<String, dynamic>>(context: context, builder: (ctx) => StatefulBuilder(builder: (ctx, setDialog) => AlertDialog(
       title: const Text('Add kitchen station'),
       content: Column(mainAxisSize: MainAxisSize.min, children: [TextField(controller: name, decoration: const InputDecoration(labelText: 'Station name')), SwitchListTile(title: const Text('Packaging station'), value: packing, onChanged: (v) => setDialog(() => packing = v))]),
       actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')), FilledButton(onPressed: () { if (name.text.trim().length >= 2) Navigator.pop(ctx, {'name': name.text.trim(), 'is_packaging': packing}); }, child: const Text('Add'))],
@@ -538,7 +587,7 @@ class _MenuManagementScreenState extends ConsumerState<MenuManagementScreen> {
     if (categories.isEmpty) { _toast(context, 'No configured product categories are available.'); return; }
     final name = TextEditingController(), sku = TextEditingController(), variant = TextEditingController(text: 'Regular'), price = TextEditingController();
     String categoryId = categories.first['id'] as String;
-    final data = await showDialog<Map<String, String>>(context: context, builder: (ctx) => StatefulBuilder(builder: (ctx, setDialog) => AlertDialog(title: const Text('Add menu product'), content: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [TextField(controller: name, decoration: const InputDecoration(labelText: 'Product name')), DropdownButtonFormField<String>(isExpanded: true, initialValue: categoryId, decoration: const InputDecoration(labelText: 'Category'), items: categories.map((c) => DropdownMenuItem(value: c['id'] as String, child: Text('${c['name']}'))).toList(), onChanged: (v) => setDialog(() => categoryId = v ?? categoryId)), TextField(controller: variant, decoration: const InputDecoration(labelText: 'Variant')), TextField(controller: sku, decoration: const InputDecoration(labelText: 'SKU')), TextField(controller: price, keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: 'Price (INR)'))])), actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')), FilledButton(onPressed: () { if (name.text.trim().isNotEmpty && sku.text.trim().isNotEmpty && double.tryParse(price.text) != null) Navigator.pop(ctx, {'name': name.text.trim(), 'category_id': categoryId, 'variant': variant.text.trim(), 'sku': sku.text.trim(), 'price': price.text.trim()}); }, child: const Text('Create'))])));
+    final data = await _showCompletedDialog<Map<String, String>>(context: context, builder: (ctx) => StatefulBuilder(builder: (ctx, setDialog) => AlertDialog(title: const Text('Add menu product'), content: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [TextField(controller: name, decoration: const InputDecoration(labelText: 'Product name')), DropdownButtonFormField<String>(isExpanded: true, initialValue: categoryId, decoration: const InputDecoration(labelText: 'Category'), items: categories.map((c) => DropdownMenuItem(value: c['id'] as String, child: Text('${c['name']}'))).toList(), onChanged: (v) => setDialog(() => categoryId = v ?? categoryId)), TextField(controller: variant, decoration: const InputDecoration(labelText: 'Variant')), TextField(controller: sku, decoration: const InputDecoration(labelText: 'SKU')), TextField(controller: price, keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: 'Price (INR)'))])), actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')), FilledButton(onPressed: () { if (name.text.trim().isNotEmpty && sku.text.trim().isNotEmpty && double.tryParse(price.text) != null) Navigator.pop(ctx, {'name': name.text.trim(), 'category_id': categoryId, 'variant': variant.text.trim(), 'sku': sku.text.trim(), 'price': price.text.trim()}); }, child: const Text('Create'))])));
     name.dispose(); sku.dispose(); variant.dispose(); price.dispose();
     if (data == null) return;
     final branch = selectedBranchStore.value!;
@@ -584,7 +633,7 @@ class _InventoryScreenState extends ConsumerState<InventoryScreen> {
   }
   Future<void> _adjust(Map<String, dynamic> stock) async {
     final delta = TextEditingController();
-    final input = await showDialog<String>(context: context, builder: (ctx) => AlertDialog(title: const Text('Adjust stock'), content: TextField(controller: delta, keyboardType: const TextInputType.numberWithOptions(decimal: true, signed: true), decoration: const InputDecoration(labelText: 'Quantity change', helperText: 'Use a positive or negative amount')), actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')), FilledButton(onPressed: () { if (double.tryParse(delta.text) != null && double.parse(delta.text) != 0) Navigator.pop(ctx, delta.text.trim()); }, child: const Text('Submit'))]));
+    final input = await _showCompletedDialog<String>(context: context, builder: (ctx) => AlertDialog(title: const Text('Adjust stock'), content: TextField(controller: delta, keyboardType: const TextInputType.numberWithOptions(decimal: true, signed: true), decoration: const InputDecoration(labelText: 'Quantity change', helperText: 'Use a positive or negative amount')), actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')), FilledButton(onPressed: () { if (double.tryParse(delta.text) != null && double.parse(delta.text) != 0) Navigator.pop(ctx, delta.text.trim()); }, child: const Text('Submit'))]));
     delta.dispose();
     if (input == null) return;
     try { await ref.read(transportProvider).post('/api/v1/inventory/branches/${selectedBranchStore.value!['id']}/adjustments', data: {'variant_id': stock['variant_id'], 'delta': input, 'idempotency_key': _key()}); await _load(); }
@@ -592,7 +641,7 @@ class _InventoryScreenState extends ConsumerState<InventoryScreen> {
   }
   Future<void> _receiveBatch(Map<String, dynamic> stock) async {
     final lot = TextEditingController(), quantity = TextEditingController(), expiry = TextEditingController();
-    final values = await showDialog<Map<String, String>>(context: context, builder: (ctx) => AlertDialog(
+    final values = await _showCompletedDialog<Map<String, String>>(context: context, builder: (ctx) => AlertDialog(
       title: const Text('Receive stock batch'),
       content: Column(mainAxisSize: MainAxisSize.min, children: [
         TextField(controller: lot, decoration: const InputDecoration(labelText: 'Lot / batch number')),
@@ -622,6 +671,11 @@ class BranchSettingsScreen extends ConsumerWidget {
   @override Widget build(BuildContext context, WidgetRef ref) => ListView(padding: const EdgeInsets.all(16), children: [
     const _Header('Branch settings', 'Switch authorized branches and manage availability'),
     ValueListenableBuilder<Map<String, dynamic>?>(valueListenable: selectedBranchStore, builder: (context, branch, _) => branch == null ? const _Notice('No active branch selected.') : Card(child: ListTile(leading: const Icon(Icons.storefront, color: QuickbuddyColors.violet), title: Text('${branch['name']}'), subtitle: Text('Status: ${branch['status']} · Orders ${branch['accepting_orders'] == true ? 'open' : 'paused'}')))),
+    ValueListenableBuilder<Map<String, dynamic>?>(valueListenable: selectedBranchStore, builder: (context, branch, _) => ListTile(
+      leading: const Icon(Icons.verified_user_outlined), title: const Text('Compliance and document verification'),
+      subtitle: const Text('Common information and evidence checklist'), trailing: const Icon(Icons.chevron_right),
+      onTap: branch == null ? null : () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => ComplianceScreen(api: ref.read(transportProvider), subjectPath: 'restaurant/${branch['id']}'))),
+    )),
     _FeatureRow('Business hours', 'No read/update hours UI is available yet.', Icons.schedule),
     _FeatureRow('Pilot handover', 'Pickup verification is not exposed for merchant users.', Icons.delivery_dining),
     _FeatureRow('Staff permissions', 'Organization membership administration is restricted to the existing API policy.', Icons.people_outline),

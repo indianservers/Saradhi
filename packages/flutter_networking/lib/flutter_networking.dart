@@ -31,6 +31,9 @@ class SecureTokenStore implements TokenStore {
   }
 }
 
+// Calling and screen transports share a session and must rotate it together.
+final _sessionRefreshes = Expando<Future<String?>>('quickbuddy session refresh');
+
 Dio createTransport(TokenStore tokens) {
   const configuredBase = String.fromEnvironment('API_BASE_URL');
   final base = configuredBase.isNotEmpty ? configuredBase :
@@ -41,7 +44,6 @@ Dio createTransport(TokenStore tokens) {
   }
   final dio = Dio(BaseOptions(baseUrl: base, connectTimeout: const Duration(seconds: 5),
       receiveTimeout: const Duration(seconds: 10)));
-  Future<String?>? refreshInFlight;
   dio.interceptors.add(InterceptorsWrapper(onRequest: (options, handler) async {
     final token = await tokens.accessToken();
     if (token != null) options.headers['Authorization'] = 'Bearer $token';
@@ -55,28 +57,35 @@ Dio createTransport(TokenStore tokens) {
       return;
     }
     try {
-      final refresh = await tokens.refreshToken();
-      if (refresh == null) {
-        await tokens.clear();
-        handler.next(error);
+      final currentAccess = await tokens.accessToken();
+      // A late 401 can belong to the token that another transport just replaced.
+      if (currentAccess != null && request.headers['Authorization'] != 'Bearer $currentAccess') {
+        request.extra['qb_retried'] = true;
+        request.headers['Authorization'] = 'Bearer $currentAccess';
+        handler.resolve(await dio.fetch(request));
         return;
       }
-      refreshInFlight ??= () async {
+      _sessionRefreshes[tokens] ??= () async {
         try {
+          final refresh = await tokens.refreshToken();
+          if (refresh == null) return null;
           final auth = Dio(BaseOptions(baseUrl: base, connectTimeout: const Duration(seconds: 5),
               receiveTimeout: const Duration(seconds: 10)));
           final response = await auth.post('/api/v1/auth/refresh', data: {'refresh_token': refresh});
           await tokens.saveTokens(response.data['access_token'] as String,
               response.data['refresh_token'] as String);
           return response.data['access_token'] as String;
-        } catch (_) {
-          await tokens.clear();
+        } on DioException catch (failure) {
+          // An interrupted connection is not evidence that the session was revoked.
+          if (failure.response?.statusCode == 401 || failure.response?.statusCode == 403) {
+            await tokens.clear();
+          }
           return null;
         } finally {
-          refreshInFlight = null;
+          _sessionRefreshes[tokens] = null;
         }
       }();
-      final refreshed = await refreshInFlight!;
+      final refreshed = await _sessionRefreshes[tokens]!;
       if (refreshed == null) {
         handler.next(error);
         return;

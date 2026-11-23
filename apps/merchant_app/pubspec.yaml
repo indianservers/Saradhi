@@ -5,6 +5,8 @@ publish_to: none
 environment:
   sdk: ">=3.9.0 <4.0.0"
 dependencies:
+  flutter_compliance:
+    path: ../../packages/flutter_compliance
   flutter:
     sdk: flutter
   flutter_core:

@@ -11,6 +11,8 @@
         android:allowBackup="false"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
+        <meta-data android:name="com.google.firebase.messaging.default_notification_channel_id" android:value="quickbuddy_transactional" />
+        <meta-data android:name="com.google.firebase.messaging.default_notification_icon" android:resource="@drawable/ic_notification" />
         <service android:name=".VoiceCallService" android:exported="false" android:foregroundServiceType="microphone" />
         <activity
             android:name=".MainActivity"

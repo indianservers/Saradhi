@@ -1,8 +1,15 @@
 import { cookies } from "next/headers";
+import { createHash } from "node:crypto";
 import { isSameOrigin } from "./request-origin";
 
 const uuid = "[0-9a-fA-F-]{36}";
 const readRoutes = [
+  /^api\/v1\/compliance\/catalog$/,
+  /^api\/v1\/compliance\/review-queue$/,
+  new RegExp(`^api/v1/compliance/cities/${uuid}/policy$`),
+  new RegExp(`^api/v1/compliance/(partner|restaurant)/${uuid}/review$`),
+  new RegExp(`^api/v1/compliance/documents/${uuid}/content$`),
+  new RegExp(`^api/v1/deliveries/${uuid}$`),
   /^api\/v1\/me$/,
   /^api\/v1\/me\/consents$/,
   /^api\/v1\/geo\/cities$/,
@@ -28,6 +35,10 @@ const readRoutes = [
   ),
 ];
 const writeRoutes = [
+  new RegExp(`^api/v1/compliance/cities/${uuid}/policy$`),
+  new RegExp(`^api/v1/compliance/(partner|restaurant)/${uuid}/decision$`),
+  new RegExp(`^api/v1/compliance/documents/${uuid}/decision$`),
+  new RegExp(`^api/v1/delivery-tasks/${uuid}/offer$`),
   /^api\/v1\/me\/consents$/,
   /^api\/v1\/admin\/customer-segments\/preview$/,
   /^api\/v1\/bulk\/imports$/,
@@ -62,6 +73,53 @@ function apiBase() {
   return parsed;
 }
 
+type RefreshedSession = {
+  access_token: string;
+  refresh_token: string;
+  expires_in: number;
+};
+// Coalesce concurrent requests in this server process so a dashboard's
+// parallel reads do not submit the same rotating refresh token twice.
+// Completed results are not cached; backend replay/revocation checks remain.
+type PendingRefresh = { work?: Promise<RefreshedSession | null>; users: number };
+// Next can instantiate a server module more than once during development.
+// Keep the in-flight coordinator shared by those instances in this process.
+const refreshRuntime = globalThis as typeof globalThis & {
+  quickbuddyPendingRefreshes?: Map<string, PendingRefresh>;
+};
+const pendingRefreshes = refreshRuntime.quickbuddyPendingRefreshes ??= new Map<string, PendingRefresh>();
+function retainRefresh(raw: string) {
+  const key = createHash("sha256").update(raw).digest("hex");
+  const pending = pendingRefreshes.get(key) ?? { users: 0 };
+  pending.users += 1;
+  pendingRefreshes.set(key, pending);
+}
+function refreshSession(raw: string): Promise<RefreshedSession | null> {
+  const key = createHash("sha256").update(raw).digest("hex");
+  const pending = pendingRefreshes.get(key)!;
+  if (pending.work) return pending.work;
+  const work = (async () => {
+      const response = await fetch(new URL("/api/v1/auth/refresh", apiBase()), {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify({ refresh_token: raw }),
+        cache: "no-store",
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) return null;
+      const session = (await response.json()) as Partial<RefreshedSession>;
+      return session.access_token && session.refresh_token && session.expires_in
+        ? session as RefreshedSession : null;
+  })();
+  pending.work = work;
+  return work;
+}
+function releaseRefresh(raw: string) {
+  const key = createHash("sha256").update(raw).digest("hex");
+  const pending = pendingRefreshes.get(key);
+  if (pending && --pending.users === 0) pendingRefreshes.delete(key);
+}
+
 export async function backendProxy(request: Request, path: string[]) {
   const route = path.join("/");
   const method = request.method.toUpperCase();
@@ -76,12 +134,18 @@ export async function backendProxy(request: Request, path: string[]) {
 
   const jar = await cookies();
   const token = jar.get("qb_access")?.value;
-  if (!token) return responseError("Authentication required.", 401);
+  const refreshToken = jar.get("qb_refresh")?.value;
+  if (!token && !refreshToken)
+    return responseError("Authentication required.", 401);
+  // Retain at request entry, before the upstream call: another request can
+  // rotate the token while this request is still waiting for its first 401.
+  if (refreshToken) retainRefresh(refreshToken);
+  try {
   const upstream = new URL(`/${route}`, apiBase());
   upstream.search = new URL(request.url).search;
   const headers = new Headers({
     accept: "application/json",
-    authorization: `Bearer ${token}`,
+    ...(token ? { authorization: `Bearer ${token}` } : {}),
   });
   for (const header of ["idempotency-key", "x-bulk-entity"]) {
     const value = request.headers.get(header);
@@ -110,36 +174,19 @@ export async function backendProxy(request: Request, path: string[]) {
     if (new TextEncoder().encode(body).byteLength > maxBytes)
       return responseError("Request body is too large.", 413);
   }
-  try {
-    let response = await fetch(upstream, {
+    // Expired access cookies disappear from the browser before an upstream
+    // request can return 401. Use the same validated refresh path in that case.
+    let response = token ? await fetch(upstream, {
       method,
       headers,
       body,
       cache: "no-store",
       signal: AbortSignal.timeout(10_000),
-    });
+    }) : responseError("Authentication required.", 401);
     if (response.status === 401) {
-      const refreshToken = jar.get("qb_refresh")?.value;
       if (refreshToken) {
-        const refreshed = await fetch(
-          new URL("/api/v1/auth/refresh", apiBase()),
-          {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              accept: "application/json",
-            },
-            body: JSON.stringify({ refresh_token: refreshToken }),
-            cache: "no-store",
-            signal: AbortSignal.timeout(10_000),
-          },
-        );
-        if (refreshed.ok) {
-          const session = (await refreshed.json()) as {
-            access_token?: string;
-            refresh_token?: string;
-            expires_in?: number;
-          };
+        const session = await refreshSession(refreshToken);
+        if (session) {
           if (
             session.access_token &&
             session.refresh_token &&
@@ -181,6 +228,7 @@ export async function backendProxy(request: Request, path: string[]) {
         "content-type":
           response.headers.get("content-type") ?? "application/json",
         "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
         ...(response.headers.get("content-disposition")
           ? {
               "content-disposition": response.headers.get(
@@ -192,6 +240,8 @@ export async function backendProxy(request: Request, path: string[]) {
     });
   } catch {
     return responseError("Configured backend is unavailable.", 503);
+  } finally {
+    if (refreshToken) releaseRefresh(refreshToken);
   }
 }
 

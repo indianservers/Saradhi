@@ -283,6 +283,7 @@ class CatalogProductOut(IdOut):
 
 class CustomerProductRatingIn(Input):
     rating: int = Field(ge=1, le=5)
+    body: str = Field(default="", max_length=2000)
 
 
 class ReviewableOrderItemOut(IdOut):
@@ -293,6 +294,7 @@ class ReviewableOrderItemOut(IdOut):
 
 class CustomerReviewOut(IdOut):
     order_item_id: UUID
+    body: str
     rating: int
     created_at: datetime
 
@@ -376,6 +378,18 @@ class CartItemOut(IdOut):
     branch_name: str | None = None
     window_starts_at: datetime | None = None
     window_ends_at: datetime | None = None
+
+
+class CustomerOrderItemOut(IdOut):
+    product_name: str
+    variant_name: str
+    quantity: Decimal
+    unit: str
+    unit_price: Decimal
+    total: Decimal
+    currency: str
+    preparation_notes: str = ""
+    addons: list[dict] = Field(default_factory=list)
 
 
 class QuoteLineOut(BaseModel):
@@ -661,6 +675,7 @@ class AvailableIn(Input):
 
 
 class LocationIn(Input):
+    location_source: Literal["device_gps", "test_injected"] = "device_gps"
     latitude: Decimal = Field(ge=-90, le=90, max_digits=10, decimal_places=7)
     longitude: Decimal = Field(ge=-180, le=180, max_digits=10, decimal_places=7)
     observed_at: datetime
@@ -871,3 +886,44 @@ class AuditOut(IdOut):
     resource_id: UUID
     created_at: datetime
     correlation_id: str
+
+
+class PartnerProfileIn(Input):
+    full_name: Name
+    id_card_reference: str = Field(min_length=1, max_length=300)
+    selfie_video_reference: str = Field(min_length=1, max_length=300)
+    aadhaar_last_four: str = Field(pattern=r"^\d{4}$")
+    aadhaar_reference: str = Field(min_length=1, max_length=300)
+    insurer: Name
+    policy_number: str = Field(min_length=1, max_length=100)
+    coverage_amount: Amount = Field(gt=0)
+    policy_starts_on: date
+    policy_expires_on: date
+    policy_document_reference: str = Field(min_length=1, max_length=300)
+    nominee_name: Name
+    nominee_relationship: Name
+    nominee_phone: str = Field(pattern=r"^\+?[0-9]{10,15}$")
+
+    @field_validator("policy_expires_on")
+    @classmethod
+    def valid_policy_period(cls, value, info):
+        starts = info.data.get("policy_starts_on")
+        if starts and value < starts:
+            raise ValueError("Policy expiry must be on or after its start date")
+        return value
+
+
+class NotificationIn(Input):
+    category: Literal["offers", "greetings", "transactional"]
+    title: str = Field(min_length=1, max_length=160)
+    body: str = Field(min_length=1, max_length=2000)
+
+
+class PushDeviceIn(Input):
+    installation_id: UUID
+    token: str = Field(min_length=20, max_length=4096)
+    platform: Literal["android", "ios"]
+
+
+class PushDeviceRemoveIn(Input):
+    installation_id: UUID

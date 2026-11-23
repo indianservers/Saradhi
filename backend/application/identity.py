@@ -119,6 +119,17 @@ async def register(session, email, password):
         await add(session, m.RoleAssignment, user_id=user.id, role_id=role.id)
     profile = FOUNDATION_MODELS["identity.customer_profiles"]
     await add(session, profile, user_id=user.id, preferred_currency="INR")
+    await add(
+        session,
+        FOUNDATION_MODELS["operations.notification_jobs"],
+        user_id=user.id,
+        category="greetings",
+        title="Welcome to Quickbuddy",
+        body="Your account is ready. Explore restaurants and schedule your first delivery.",
+        channel="in_app",
+        status="available",
+        available_at=now(),
+    )
     return user
 
 

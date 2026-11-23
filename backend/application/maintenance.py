@@ -17,18 +17,57 @@ from backend.persistence.foundations import FOUNDATION_MODELS as F
 async def expire_reservations(session, limit=100, reservation_id=None):
     scope = [m.Reservation.id == reservation_id] if reservation_id is not None else []
     rows = (
-        await session.scalars(
-            select(m.Reservation)
+        await session.execute(
+            select(m.Reservation.id, m.MerchantOrder.order_id)
+            .join(m.OrderItem, m.OrderItem.id == m.Reservation.order_item_id)
+            .join(m.MerchantOrder, m.MerchantOrder.id == m.OrderItem.merchant_order_id)
             .where(m.Reservation.status == "reserved", m.Reservation.expires_at <= now())
+            .where(
+                ~select(m.PaymentIntent.id)
+                .where(
+                    m.PaymentIntent.order_id == m.MerchantOrder.order_id,
+                    m.PaymentIntent.status == "confirmed",
+                )
+                .exists()
+            )
             .where(*scope)
             .order_by(m.Reservation.stock_id, m.Reservation.id)
-            .with_for_update(skip_locked=True)
             .limit(limit)
         )
     ).all()
-    for reservation in rows:
+    expired = 0
+    for reservation_id, order_id in rows:
+        # Match payment confirmation/merchant acceptance lock order. Recheck
+        # after locking so a concurrent payment cannot lose its stock hold.
+        order = await session.scalar(
+            select(m.Order).where(m.Order.id == order_id).with_for_update(skip_locked=True)
+        )
+        if order is None:
+            continue
+        paid = await session.scalar(
+            select(m.PaymentIntent.id)
+            .where(
+                m.PaymentIntent.order_id == order_id,
+                m.PaymentIntent.status == "confirmed",
+            )
+            .limit(1)
+        )
+        if paid:
+            continue
+        reservation = await session.scalar(
+            select(m.Reservation)
+            .where(m.Reservation.id == reservation_id)
+            .with_for_update(skip_locked=True)
+        )
+        if (
+            reservation is None
+            or reservation.status != "reserved"
+            or reservation.expires_at > now()
+        ):
+            continue
         await release_reservation(session, reservation, None, "reservation-expiry")
-    return len(rows)
+        expired += 1
+    return expired
 
 
 async def materialize_occurrences(session, plan_id, instants):

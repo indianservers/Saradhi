@@ -23,6 +23,14 @@ def distance_m(lat1, lon1, lat2, lon2):
 
 
 async def ingest_location(session, actor, values, settings):
+    if values.location_source == "test_injected" and not (
+        settings.app_env in {"development", "test"} and settings.sandbox_payments_enabled
+    ):
+        raise BusinessError(
+            "test_location_disabled",
+            "Synthetic locations are restricted to local sandbox testing",
+            403,
+        )
     pilot = await session.scalar(
         select(m.Pilot).where(m.Pilot.user_id == UUID(actor.subject)).with_for_update()
     )

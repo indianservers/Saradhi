@@ -27,6 +27,7 @@ from backend.application.common import now, scoped
 from backend.application.identity import LocalTokenVerifier
 from backend.domain.rules import BusinessError
 from backend.integrations.maps.routing import UnavailableRoutingProvider
+from backend.modules.compliance.routes import router as compliance_router
 from backend.modules.tracking.realtime import serve_socket
 from backend.persistence import models as m
 from backend.persistence.foundations import FOUNDATION_MODELS as F
@@ -110,7 +111,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_origins=settings.cors_origins,
         allow_credentials=False,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-        allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+        allow_headers=["Authorization", "Content-Type", "X-Request-ID", "Idempotency-Key"],
         expose_headers=["X-Request-ID"],
     )
 
@@ -353,6 +354,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def me(principal: Annotated[Principal, Depends(current_principal)]):
         return PrincipalView(subject=principal.subject, roles=sorted(principal.roles))
 
+    app.include_router(compliance_router)
     app.include_router(router)
     app.include_router(customer_channel_router)
     app.include_router(voice_router)

@@ -2,7 +2,10 @@ import 'dart:async';
 import 'location_sender.dart';
 
 import 'package:dio/dio.dart';
+import 'package:flutter_compliance/flutter_compliance.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/semantics.dart' show SemanticsHandle;
 import 'package:flutter_calling/flutter_calling.dart';
 import 'package:flutter_core/flutter_core.dart';
 import 'package:flutter_design_system/flutter_design_system.dart';
@@ -16,6 +19,7 @@ final pilotTokenStore = SecureTokenStore();
 final deliveryCalls = DeliveryCallController(api: createTransport(pilotTokenStore), tokens: pilotTokenStore);
 final transportProvider = Provider((ref) => createTransport(pilotTokenStore));
 final pilotProfileStore = ValueNotifier<Map<String, dynamic>?>(null);
+const localSyntheticRoute = previewMode && bool.fromEnvironment('ENABLE_LOCAL_TEST_ROUTE') && String.fromEnvironment('API_BASE_URL') == 'http://127.0.0.1:8000';
 final pilotLocationReporter = PilotLocationReporter();
 
 final router = GoRouter(initialLocation: '/login', routes: [
@@ -35,10 +39,15 @@ final router = GoRouter(initialLocation: '/login', routes: [
   ]),
 ]);
 
-void main() => runApp(ProviderScope(child: QuickbuddyApp(
+SemanticsHandle? webSemantics;
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  if (kIsWeb) webSemantics = WidgetsBinding.instance.ensureSemantics();
+  runApp(ProviderScope(child: QuickbuddyApp(
   title: 'Quickbuddy Pilot', theme: quickbuddyTheme(), router: router,
   builder: (context, child) => DeliveryCallOverlay(controller: deliveryCalls, peerLabel: 'Customer', child: child ?? const SizedBox.shrink()),
 )));
+}
 
 List<Map<String, dynamic>> _rows(dynamic response) {
   final items = response is Map ? response['items'] : null;
@@ -62,6 +71,19 @@ void _toast(BuildContext context, String message) => ScaffoldMessenger.of(contex
   ..showSnackBar(SnackBar(content: Text(message)));
 
 class PilotLocationReporter with WidgetsBindingObserver {
+  double syntheticLatitude = 18.5204, syntheticLongitude = 73.8567;
+  Future<void> sendSynthetic(Dio api, {double? latitude, double? longitude}) async {
+    if (!localSyntheticRoute || !_foreground) return;
+    syntheticLatitude = latitude ?? syntheticLatitude;
+    syntheticLongitude = longitude ?? syntheticLongitude;
+    final result = await uploadPilotPosition(api, pilotTokenStore, {
+      'latitude': syntheticLatitude.toStringAsFixed(7),
+      'longitude': syntheticLongitude.toStringAsFixed(7),
+      'observed_at': DateTime.now().toUtc().toIso8601String(),
+      'accuracy_m': '5.00', 'app_state': 'foreground', 'location_source': 'test_injected',
+    });
+    if (result['accepted'] != true) throw StateError('Synthetic observation rejected: ${result['reason']}');
+  }
   StreamSubscription<Position>? _subscription;
   Timer? _heartbeat;
   bool _refreshing = false;
@@ -73,6 +95,17 @@ class PilotLocationReporter with WidgetsBindingObserver {
   String? lastError;
 
   Future<void> start(Dio api, {bool activeWork = false}) async {
+    if (localSyntheticRoute) {
+      _api = api; _foreground = true;
+      await sendSynthetic(api);
+      if (!_started) {
+        WidgetsBinding.instance.addObserver(this);
+        _heartbeat = Timer.periodic(const Duration(seconds: 30), (_) {
+          if (_foreground) unawaited(sendSynthetic(api).catchError((Object e) { lastError = _error(e); }));
+        });
+      }
+      _started = true; return;
+    }
     if (_started) {
       if (_activeWork != activeWork) {
         _activeWork = activeWork;
@@ -155,6 +188,7 @@ class PilotLocationReporter with WidgetsBindingObserver {
   }
 
   Future<void> _refresh() async {
+    if (localSyntheticRoute) { if (_api != null && _foreground) await sendSynthetic(_api!); return; }
     final api = _api;
     if (!_foreground || !_started || api == null || _refreshing) return;
     _refreshing = true;
@@ -381,7 +415,7 @@ class _PilotDashboardScreenState extends ConsumerState<PilotDashboardScreen> {
         if (profile?['location_consent'] != true) {
           final accepted = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
             title: const Text('Location while online'),
-            content: const Text('Quickbuddy will send your foreground location while you are online so dispatch and active customers can see delivery progress. Tracking stops when you go offline. Background tracking is not enabled.'),
+            content: Text(localSyntheticRoute ? 'This local test build sends synthetic route coordinates to the local Quickbuddy API while foregrounded. It does not read device GPS. Agree to share these synthetic observations for this test?' : 'Quickbuddy will send your foreground location while you are online so dispatch and active customers can see delivery progress. Tracking stops when you go offline. Background tracking is not enabled.'),
             actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Not now')),
               FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Agree and continue'))],
           ));
@@ -413,6 +447,14 @@ class _PilotDashboardScreenState extends ConsumerState<PilotDashboardScreen> {
     final active = assignments.where((a) => const {'accepted', 'picked_up'}.contains(a['assignment_status'])).length;
     return RefreshIndicator(onRefresh: _load, child: ListView(padding: const EdgeInsets.all(16), children: [
       const _ScreenTitle('Pilot home', 'Your live Quickbuddy delivery workspace'),
+      if (localSyntheticRoute) ...[
+        const QbPreviewNotice(message: 'LOCAL TEST: synthetic GPS. No device GPS is read. Route position changes only when a test point is selected. Publication timestamps are current. Foreground only.'),
+        Wrap(children: [for (final point in <(String, double, double)>[('At restaurant',18.5204,73.8567),('Route midpoint',18.5212,73.8575),('At customer',18.5220,73.8583)])
+          TextButton(onPressed: profile?['state'] == 'offline' ? null : () async {
+            try { await pilotLocationReporter.sendSynthetic(ref.read(transportProvider), latitude: point.$2, longitude: point.$3); if (mounted) _toast(context, 'Synthetic point published: ${point.$1}'); }
+            catch (e) { if (mounted) _toast(context, _error(e)); }
+          }, child: Text(point.$1))]),
+      ],
       if (loading) const Center(child: CircularProgressIndicator()),
       if (error != null) _Notice(error!, action: TextButton(onPressed: _load, child: const Text('Retry'))),
       if (!loading && profile != null) ...[
@@ -612,10 +654,7 @@ class _MultiStopScreenState extends ConsumerState<MultiStopScreen> {
     if (a['task_status'] == 'picked_up') {
       await _openMaps(drop?['latitude'], drop?['longitude']);
     } else if (a['merchant_order_status'] == 'ready') {
-      try {
-        await ref.read(transportProvider).post('/api/v1/delivery-tasks/${a['delivery_task_id']}/pickup', data: {'expected_version': a['task_version']});
-        await _load();
-      } catch (e) { if (mounted) _toast(context, _error(e)); await _load(); }
+      context.go('/pickup');
     } else {
       await _openMaps(pickup['latitude'], pickup['longitude']);
     }
@@ -632,7 +671,7 @@ class _MultiStopScreenState extends ConsumerState<MultiStopScreen> {
       final id = '${a['delivery_task_id']}';
       final pickedUp = a['task_status'] == 'picked_up';
       final eta = etaByTask[id];
-      final packageCount = (a['order_items'] as List? ?? const []).fold<int>(0, (sum, item) => sum + (int.tryParse('${(item as Map)['quantity']}') ?? 0));
+      final packageCount = (a['order_items'] as List? ?? const []).length;
       final destinationName = pickedUp ? (drop?['label'] ?? 'Customer drop-off') : pickup['name'];
       final etaTime = DateTime.tryParse('${eta?['delivery_at']}')?.toLocal();
       final distanceMeters = double.tryParse('${eta?['distance_m']}');
@@ -649,7 +688,7 @@ class _MultiStopScreenState extends ConsumerState<MultiStopScreen> {
         SizedBox(width: double.infinity, child: FilledButton.icon(
           onPressed: () => _primaryAction(a),
           icon: Icon(pickedUp ? Icons.navigation : a['merchant_order_status'] == 'ready' ? Icons.inventory_2_outlined : Icons.navigation),
-          label: Text(pickedUp ? 'Navigate to customer' : a['merchant_order_status'] == 'ready' ? 'Verify pickup' : 'Navigate to merchant'),
+          label: Text(pickedUp ? 'Navigate to customer' : a['merchant_order_status'] == 'ready' ? 'Review pickup details' : 'Navigate to merchant'),
         )),
         ExpansionTile(
           tilePadding: EdgeInsets.zero,
@@ -661,6 +700,7 @@ class _MultiStopScreenState extends ConsumerState<MultiStopScreen> {
         ),
       ])));
     }),
+    OutlinedButton.icon(onPressed: () => context.go('/pickup'), icon: const Icon(Icons.list_alt), label: const Text('View assigned stops')),
     const QbPreviewNotice(message: 'Stop numbers follow the server assignment list; they do not represent an optimized multi-order route. Batched assignments and configured road routing are not available. ETA is shown only when the backend routing provider returns a result.'),
   ]));
 }
@@ -932,10 +972,26 @@ class PilotProfileScreen extends ConsumerStatefulWidget {
 class _PilotProfileScreenState extends ConsumerState<PilotProfileScreen> {
   Map<String, dynamic>? profile;
   bool loading = true, revoking = false;
+  List<Map<String, dynamic>> incidents = [], ratings = [];
+  dynamic averageRating;
+  int ratingCount = 0;
   String? error;
   @override void initState() { super.initState(); _load(); }
   Future<void> _load() async {
-    try { final r = await ref.read(transportProvider).get('/api/v1/pilots/me'); if (mounted) setState(() { profile = Map<String, dynamic>.from(r.data); loading = false; error = null; }); }
+    try {
+      final api = ref.read(transportProvider);
+      final r = await api.get('/api/v1/pilots/me');
+      final history = await api.get('/api/v1/pilots/me/complaints');
+      final feedback = await api.get('/api/v1/pilots/me/ratings');
+      if (mounted) setState(() {
+        profile = Map<String, dynamic>.from(r.data);
+        incidents = _rows(history.data);
+        ratings = _rows(feedback.data);
+        averageRating = feedback.data['average_rating'];
+        ratingCount = feedback.data['review_count'] as int;
+        loading = false; error = null;
+      });
+    }
     catch (e) { if (mounted) setState(() { loading = false; error = _error(e); }); }
   }
   Future<void> _stopSharing() async {
@@ -968,16 +1024,41 @@ class _PilotProfileScreenState extends ConsumerState<PilotProfileScreen> {
   }
   @override
   Widget build(BuildContext context) => ListView(padding: const EdgeInsets.all(16), children: [
-    const _ScreenTitle('Pilot profile', 'Account state and operational readiness'),
+    const _ScreenTitle('Delivery partner profile', 'Identity verification, insurance and family protection'),
     if (loading) const Center(child: CircularProgressIndicator()) else if (profile != null) Card(child: ListTile(
       leading: const CircleAvatar(child: Icon(Icons.person_outline)),
       title: Text(profile?['verified'] == true ? 'Approved pilot' : 'Approval pending'),
       subtitle: Text('State: ${profile?['state']} · Vehicle: ${profile?['vehicle_type']} · Location consent: ${profile?['location_consent'] == true ? 'on file' : 'not given'}'),
     )),
+    if (!loading && profile != null) ...[
+      Card(child: ListTile(leading: const Icon(Icons.badge_outlined),
+        title: Text('Delivery partner ID card'),
+        subtitle: Text('Partner ID: ${profile?['id']}\nVerification: ${profile?['verified'] == true ? 'Verified by Quickbuddy' : 'Pending review'}'),
+        isThreeLine: true)),
+      Card(child: ListTile(leading: const Icon(Icons.verified_user_outlined), title: const Text('Compliance and document verification'),
+        subtitle: const Text('Common identity, vehicle, insurance and nominee information'),
+        trailing: const Icon(Icons.chevron_right), onTap: () async {
+          await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => ComplianceScreen(api: ref.read(transportProvider), subjectPath: 'partner/me')));
+          await _load();
+        })),
+      const SizedBox(height: 20),
+      Card(child: ListTile(leading: const Icon(Icons.star, color: QuickbuddyColors.orange),
+        title: Text(averageRating == null ? 'No customer ratings yet' : '${num.parse('$averageRating').toStringAsFixed(1)} / 5'),
+        subtitle: Text('$ratingCount verified delivery ratings'))),
+      for (final rating in ratings) Card(child: ListTile(
+        title: Text('${rating['rating']} / 5'),
+        subtitle: Text('${rating['body']}\n${rating['created_at']}'))),
+      Text('Previous complaints and incidents', style: Theme.of(context).textTheme.titleMedium),
+      const Text('Complaint and incident records associated with your deliveries, including their current resolution status.'),
+      if (incidents.isEmpty) const Card(child: ListTile(title: Text('No complaints or incidents recorded'))),
+      for (final item in incidents) Card(child: ListTile(
+        leading: const Icon(Icons.report_outlined), title: Text('${item['summary']}'),
+        subtitle: Text('${item['category']} · ${item['status']}\n${item['created_at']}${item['resolution_summary'] == null ? '' : '\n${item['resolution_summary']}'}'),
+      )),
+    ],
     if (error != null) QbPreviewNotice(message: error!),
     TextButton.icon(onPressed: () async { await Geolocator.openAppSettings(); }, icon: const Icon(Icons.settings_outlined), label: const Text('Location permission settings')),
     if (profile?['location_consent'] == true) TextButton.icon(onPressed: revoking ? null : _stopSharing, icon: const Icon(Icons.location_off_outlined), label: Text(revoking ? 'Stopping…' : 'Stop location sharing')),
-    const QbPreviewNotice(message: 'Identity documents, full KYC status history, vehicle details, emergency contact, bank payout, support tickets and shift scheduling are not writable/readable through current pilot APIs.'),
     TextButton.icon(onPressed: _logout, icon: const Icon(Icons.logout), label: const Text('Sign out')),
   ]);
 }

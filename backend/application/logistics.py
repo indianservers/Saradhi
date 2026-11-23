@@ -109,6 +109,10 @@ async def offer(session, actor, task_id, pilot_id, request_id):
     strategy = DispatchStrategy()
     scored = []
     for candidate, location in candidates:
+        from backend.modules.compliance.service import readiness
+
+        if not (await readiness(session, "partner", candidate.id))["eligible"]:
+            continue
         active = active_by_pilot.get(candidate.id, 0)
         if active >= candidate.max_active_tasks or candidate.state == "suspended":
             continue
@@ -159,6 +163,9 @@ async def accept(session, actor, assignment_id, request_id):
     )
     pilot = await Repository(session).require(m.Pilot, assignment.pilot_id, lock=True)
     owned(actor, pilot.user_id)
+    from backend.modules.compliance.service import ensure_approved
+
+    await ensure_approved(session, "partner", pilot.id)
     if not pilot.verified:
         raise BusinessError("pilot_unverified", "Pilot verification has been revoked", 403)
     if assignment.status == "accepted" and task.status == "assigned":

@@ -1320,6 +1320,12 @@ def register():
             "body": "text",
             "moderation_status": "text",
         },
+        "pilot_reviews": {
+            "user_id": "identity.users",
+            "assignment_id": "fulfillment.pilot_assignments",
+            "rating": "int",
+            "body": "text",
+        },
         "review_media": {"review_id": "engagement.reviews", "private_object_key": "text"},
         "review_moderation": {
             "review_id": "engagement.reviews",
@@ -1349,9 +1355,11 @@ def register():
             "customer_preferences": [("user_id", "preference_key")],
             "loyalty_transactions": [("idempotency_key",)],
             "reviews": [("user_id", "order_item_id")],
+            "pilot_reviews": [("assignment_id",)],
         }.get(name, [])
         checks = {
             "reviews": ["rating BETWEEN 1 AND 5"],
+            "pilot_reviews": ["rating BETWEEN 1 AND 5"],
             "coupons": [
                 "total_limit > 0 AND per_user_limit > 0 AND per_merchant_limit > 0 "
                 "AND redeemed BETWEEN 0 AND total_limit"
@@ -1405,6 +1413,10 @@ def register():
         },
         "notification_jobs": {
             "user_id": "identity.users",
+            "category": "text",
+            "title": "text",
+            "body": "text",
+            "read_at": "timestamp?",
             "template_id": "engagement.communication_templates?",
             "event_id": "integration.outbox_events?",
             "channel": "text",

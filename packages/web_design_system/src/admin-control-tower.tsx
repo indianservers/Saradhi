@@ -46,7 +46,7 @@ type Branch = {
 type Dispatch = {
   city_id: string;
   counts: Record<string, number>;
-  tasks: { id: string; status: string; version: number }[];
+  tasks: { id: string; status: string; version: number; order_id: string; merchant_name: string; merchant_status: string; delivery_method: string }[];
 };
 type Fleet = { counts: Record<string, number>; generated_at: string };
 type Incident = {
@@ -118,15 +118,14 @@ function useLive<T>(path: string | null): Result<T> {
       setLoading(false);
       return;
     }
-    const controller = new AbortController();
+    let active = true;
     let inFlight = false;
     const run = async () => {
-      if (inFlight || controller.signal.aborted) return;
+      if (inFlight || !active) return;
       inFlight = true;
       try {
         const response = await fetch(`/api/backend/${path}`, {
           cache: "no-store",
-          signal: controller.signal,
         });
         const body = await response.json().catch(() => ({}));
         if (!response.ok)
@@ -135,13 +134,13 @@ function useLive<T>(path: string | null): Result<T> {
               body.detail ??
               `Backend returned ${response.status}`,
           );
-        if (!controller.signal.aborted) {
+        if (active) {
           setData(body as T);
           setError("");
           setLoading(false);
         }
       } catch (reason) {
-        if (!controller.signal.aborted) {
+        if (active) {
           setData(null);
           setError(
             reason instanceof Error ? reason.message : "Backend request failed",
@@ -160,7 +159,9 @@ function useLive<T>(path: string | null): Result<T> {
       if (document.visibilityState === "visible") void run();
     }, 30_000);
     return () => {
-      controller.abort();
+      // A proxy read can rotate an HttpOnly session cookie. Let it finish so
+      // refresh/navigation cannot discard the rotated cookie; ignore old data.
+      active = false;
       window.clearInterval(timer);
     };
   }, [path, version]);
@@ -209,10 +210,28 @@ function Metric({
   );
 }
 
-export function AdminControlTower() {
+export function AdminControlTower({ complianceHref }: { complianceHref?: string } = {}) {
   const [cityId, setCityId] = useState("");
   const [organizationId, setOrganizationId] = useState("");
   const [screen, setScreen] = useState("overview");
+  const [trackedTask, setTrackedTask] = useState("");
+  const [dispatchBusy, setDispatchBusy] = useState("");
+  const [dispatchMessage, setDispatchMessage] = useState("");
+  async function offerTask(taskId: string) {
+    if (dispatchBusy) return;
+    setDispatchBusy(taskId);
+    setDispatchMessage("");
+    try {
+      const response = await fetch(`/api/backend/api/v1/delivery-tasks/${taskId}/offer`, {
+        method: "POST", headers: {"content-type": "application/json"}, body: JSON.stringify({}),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error?.message ?? result.detail ?? "Dispatch offer failed");
+      setDispatchMessage(`Offer created for task ${taskId}. Partner acceptance is required.`);
+      dispatch.reload();
+    } catch (error) { setDispatchMessage(error instanceof Error ? error.message : "Dispatch failed"); }
+    finally { setDispatchBusy(""); }
+  }
   const cities = useLive<{ items: City[] }>(
     "api/v1/operations/authorized-cities?limit=100",
   );
@@ -313,6 +332,12 @@ export function AdminControlTower() {
               <span>{label}</span>
             </button>
           ))}
+          {complianceHref && (
+            <a className="qb-nav-item" href={complianceHref}>
+              <ShieldCheck size={16} />
+              <span>Compliance and document verification</span>
+            </a>
+          )}
         </nav>
         <div className="qb-sidebar-bottom">
           <ShieldCheck size={15} /> Backend enforced scopes
@@ -445,6 +470,7 @@ export function AdminControlTower() {
                     </div>
                   </div>
                   <Notice error={dispatch.error} />
+              {dispatchMessage && <p role="status">{dispatchMessage}</p>}
                   {dispatch.data ? (
                     <div className="qb-table-wrap">
                       <table>
@@ -522,6 +548,7 @@ export function AdminControlTower() {
                 </div>
               </div>
               <Notice error={dispatch.error} />
+              {dispatchMessage && <p role="status">{dispatchMessage}</p>}
               {dispatch.data?.tasks.length ? (
                 <div className="qb-table-wrap">
                   <table>
@@ -529,7 +556,7 @@ export function AdminControlTower() {
                       <tr>
                         <th>Task</th>
                         <th>Status</th>
-                        <th>Version</th>
+                        <th>Version</th><th>Order / merchant</th><th>Preparation</th><th>Dispatch</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -537,7 +564,12 @@ export function AdminControlTower() {
                         <tr key={task.id}>
                           <td className="mono">{task.id}</td>
                           <td>{task.status.replaceAll("_", " ")}</td>
-                          <td>{task.version}</td>
+                          <td>{task.version}<br /><button className="qb-button" onClick={() => setTrackedTask(task.id)}>Track delivery</button></td>
+                          <td><span className="mono">{task.order_id}</span><br />{task.merchant_name}<br />{task.delivery_method}</td>
+                          <td>{task.merchant_status}</td>
+                          <td>{task.delivery_method !== "pickup" && task.status === "unassigned" &&
+                            <button className="qb-button" disabled={!!dispatchBusy || !["accepted", "preparing", "ready"].includes(task.merchant_status)}
+                              onClick={() => void offerTask(task.id)}>Offer to eligible partner</button>}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -559,6 +591,7 @@ export function AdminControlTower() {
               )}
             </section>
           )}
+          {screen === "dispatch" && trackedTask && <DeliveryTrackingPanel taskId={trackedTask} />}
           {screen === "merchants" && (
             <section className="qb-panel">
               <div className="qb-panel-head">
@@ -2376,4 +2409,15 @@ function CustomerDirectory({ cityId }: { cityId: string }) {
       </section>
     </section>
   );
+}
+
+function DeliveryTrackingPanel({taskId}: {taskId: string}) {
+  const resource = useLive<{delivery_id:string;status:string;merchant_status:string;generated_at:string;pilot_location:null|{latitude:string;longitude:string;observed_at:string;valid_until:string;source:string}}>(`api/v1/deliveries/${taskId}`);
+  const sample = resource.data?.pilot_location;
+  return <section className="qb-panel"><h2>Delivery tracking</h2><p className="mono">{taskId}</p>
+    <button className="qb-button" onClick={resource.reload}>Refresh delivery tracking</button><Notice error={resource.error}/>
+    {resource.data && <><p>Delivery: {resource.data.status} · Restaurant: {resource.data.merchant_status}</p>
+      {sample ? <p>{sample.source === "test_injected" ? "Synthetic GPS" : "Device GPS"}: {sample.latitude}, {sample.longitude}<br/>Observed: {sample.observed_at}<br/>Valid until: {sample.valid_until}</p> : <p>Location unavailable or no longer shared.</p>}
+      <p>Snapshot: {resource.data.generated_at}. No road ETA is estimated.</p></>}
+  </section>;
 }

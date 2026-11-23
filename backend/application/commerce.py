@@ -18,6 +18,9 @@ from backend.persistence.repositories import Repository
 
 
 async def serviceable(session, branch, window, method, address, category_id):
+    from backend.modules.compliance.service import ensure_approved
+
+    await ensure_approved(session, "restaurant", branch.id)
     city = await session.get(m.City, branch.city_id)
     instant = window.starts_at
     if not city.active or branch.status != "approved" or not branch.accepting_orders:
@@ -198,6 +201,25 @@ async def make_quote(session, actor, cart_id):
     if len(rows) > 100:
         raise BusinessError("cart_limit", "At most 100 cart lines are supported", 422)
     pairs = {(branch.id, variant.id) for _, variant, _, branch, _ in rows}
+    stocks = {
+        (stock.branch_id, stock.variant_id): stock
+        for stock in (
+            await session.scalars(
+                select(m.Stock).where(tuple_(m.Stock.branch_id, m.Stock.variant_id).in_(pairs))
+            )
+        ).all()
+    }
+    requested = defaultdict(Decimal)
+    for item, variant, product, branch, _ in rows:
+        key = (branch.id, variant.id)
+        requested[key] += item.quantity
+        stock = stocks.get(key)
+        if stock is None or stock.on_hand - stock.reserved < requested[key]:
+            raise BusinessError(
+                "out_of_stock",
+                f"{product.name} · {variant.name} is unavailable in the requested quantity. "
+                "Remove it or reduce the quantity before checkout.",
+            )
     product_ids = {product.id for _, _, product, _, _ in rows}
     address_ids = {item.address_id for item, _, _, _, _ in rows if item.address_id}
     addresses = {
@@ -700,7 +722,19 @@ async def merchant_transition(session, actor, child_id, target, version, request
         )
     ).all()
     if target == "accepted":
-        if any(r.status != "reserved" or r.expires_at <= now() for r in reservations):
+        paid = await session.scalar(
+            select(m.PaymentIntent.id)
+            .where(
+                m.PaymentIntent.order_id == order.id,
+                m.PaymentIntent.status == "confirmed",
+            )
+            .limit(1)
+        )
+        # The checkout TTL limits unpaid holds. Payment commits the held stock
+        # until acceptance or an explicit cancellation/refund workflow.
+        if not reservations or any(
+            r.status != "reserved" or (r.expires_at <= now() and not paid) for r in reservations
+        ):
             raise BusinessError(
                 "reservation_expired", "Inventory reservation expired; order must be requoted"
             )

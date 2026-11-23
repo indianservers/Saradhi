@@ -1,9 +1,12 @@
 import 'dart:async';
 import 'dart:math';
 import 'delivery_map.dart';
+import 'push_notifications.dart';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/semantics.dart' show SemanticsHandle;
 import 'package:flutter_calling/flutter_calling.dart';
 import 'package:flutter_core/flutter_core.dart';
 import 'package:flutter_design_system/flutter_design_system.dart';
@@ -12,6 +15,8 @@ import 'package:go_router/go_router.dart';
 import 'package:razorpay_flutter/razorpay_flutter.dart';
 
 final tokenStore = SecureTokenStore();
+final customerPush = CustomerPushNotifications(tokens: tokenStore,
+  onOpen: (category) => router.go('/notifications?category=$category'));
 final deliveryCalls = DeliveryCallController(api: createTransport(tokenStore), tokens: tokenStore);
 final transportProvider = Provider((ref) => createTransport(tokenStore));
 final cartIdStore = ValueNotifier<String?>(null);
@@ -35,6 +40,7 @@ final router = GoRouter(routes: [
       GoRoute(path: '/orders', builder: (_, __) => const OrdersScreen()),
       GoRoute(path: '/orders/:orderId/tracking', builder: (_, s) => TrackingScreen(orderId: s.pathParameters['orderId']!)),
       GoRoute(path: '/orders/:orderId/complete', builder: (_, s) => OrderScreen(orderId: s.pathParameters['orderId']!)),
+      GoRoute(path: '/notifications', builder: (_, state) => NotificationsScreen(initialCategory: state.uri.queryParameters['category'])),
       GoRoute(path: '/account', builder: (_, __) => const AccountScreen()),
     ],
   ),
@@ -50,9 +56,15 @@ ThemeData customerTheme() => quickbuddyTheme().copyWith(
   ),
 );
 
-void main() => runApp(ProviderScope(child: QuickbuddyApp(
+SemanticsHandle? webSemantics;
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  if (kIsWeb) webSemantics = WidgetsBinding.instance.ensureSemantics();
+  runApp(ProviderScope(child: QuickbuddyApp(
   title: 'Quickbuddy', theme: customerTheme(), router: router,
   builder: (context, child) => DeliveryCallOverlay(controller: deliveryCalls, peerLabel: 'Delivery partner', child: child ?? const SizedBox.shrink()))));
+  unawaited(customerPush.initialize());
+}
 
 class CustomerShell extends StatelessWidget {
   const CustomerShell({super.key, required this.path, required this.child});
@@ -129,14 +141,15 @@ class HomeScreen extends ConsumerStatefulWidget {
   @override ConsumerState<HomeScreen> createState() => _HomeScreenState();
 }
 class _HomeScreenState extends ConsumerState<HomeScreen> {
-  bool loading = true, addressLoading = false, picksLoading = false;
+  bool loading = true, addressLoading = false, picksLoading = false, signedIn = false;
   String? error, selectedAddress, activeOrderId;
   List<Map<String, dynamic>> branches = [], picks = [];
   @override void initState() { super.initState(); _load(); }
   Future<void> _load() async {
     try {
+      final authenticated = await _signedIn();
       final response = await ref.read(transportProvider).get('/api/v1/merchants/branches?limit=12');
-      if (mounted) setState(() { branches = _items(response.data); loading = false; error = null; });
+      if (mounted) setState(() { branches = _items(response.data); signedIn = authenticated; loading = false; error = null; });
       unawaited(_refreshCartCount(ref.read(transportProvider)).catchError((_) => 0));
     } catch (e) { if (mounted) setState(() { loading = false; error = _message(e); }); }
     unawaited(_loadAddress());
@@ -193,15 +206,19 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }
   void _browseType(String type) => context.push('/search?type=$type');
   @override Widget build(BuildContext context) => RefreshIndicator(onRefresh: _load, child: ListView(padding: const EdgeInsets.fromLTRB(16, 8, 16, 22), children: [
-    Row(children: [InkWell(onTap: () => context.push('/onboarding'), child: const QbBrand()), const Spacer(), ValueListenableBuilder<int>(valueListenable: cartCountStore, builder: (_, count, __) => IconButton(tooltip: 'Your cart', onPressed: () => context.push('/cart'), icon: Badge(isLabelVisible: count > 0, label: Text('$count'), child: const Icon(Icons.shopping_bag_outlined)))), IconButton(tooltip: 'Account', onPressed: () => context.go('/account'), icon: const Icon(Icons.person_outline))]),
-    Row(children: [
-      InkWell(onTap: _chooseAddress, borderRadius: BorderRadius.circular(12), child: Row(mainAxisSize: MainAxisSize.min, children: [
-        const Icon(Icons.location_on_rounded, color: QuickbuddyColors.orange, size: 20), const SizedBox(width: 5),
-        Column(crossAxisAlignment: CrossAxisAlignment.start, children: [const Text('Deliver to', style: TextStyle(fontSize: 10, color: QuickbuddyColors.muted)), Text(addressLoading ? 'Loading address…' : selectedAddress ?? 'Choose your location', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700))]),
+    Row(children: [InkWell(onTap: () => context.push('/onboarding'), child: const QbBrand()), const Spacer(), ValueListenableBuilder<int>(valueListenable: cartCountStore, builder: (_, count, __) => Semantics(label: 'Your cart, $count item${count == 1 ? '' : 's'}', button: true, onTap: () => context.push('/cart'), excludeSemantics: true, child: IconButton(tooltip: 'Your cart', onPressed: () => context.push('/cart'), icon: Badge(isLabelVisible: count > 0, label: Text('$count'), child: const Icon(Icons.shopping_bag_outlined))))), IconButton(tooltip: 'Account', onPressed: () => context.go('/account'), icon: const Icon(Icons.person_outline))]),
+    Row(children: [Expanded(child: InkWell(onTap: _chooseAddress,
+      borderRadius: BorderRadius.circular(12), child: Row(children: [
+        const Icon(Icons.location_on_rounded, color: QuickbuddyColors.orange, size: 20),
+        const SizedBox(width: 5),
+        Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          const Text('Deliver to', style: TextStyle(fontSize: 10, color: QuickbuddyColors.muted)),
+          Text(addressLoading ? 'Loading address...' : selectedAddress ?? 'Choose your location',
+            maxLines: 1, overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+        ])),
         const Icon(Icons.keyboard_arrow_down, size: 18),
-      ])),
-      const Spacer(),
-    ]),
+      ])))]),
     const SizedBox(height: 10),
     InkWell(onTap: () => context.go('/search'), child: IgnorePointer(child: TextField(decoration: InputDecoration(prefixIcon: const Icon(Icons.search), hintText: 'Search restaurants, products…', filled: true, fillColor: Colors.white, border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: const BorderSide(color: QuickbuddyColors.line)))))),
     const SizedBox(height: 12),
@@ -234,6 +251,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       })),
     ],
     const SizedBox(height: 8),
+    TextButton.icon(onPressed: () => context.push('/notifications'), icon: const Icon(Icons.notifications_outlined), label: const Text('Live notifications')),
     QbSectionTitle('Explore more', action: 'Browse', onAction: () => context.go('/restaurants')),
     Wrap(spacing: 8, runSpacing: 8, children: [
       _ExploreTile(icon: Icons.local_florist_outlined, label: 'Fresh produce', onTap: () => _browseType('grocery')),
@@ -241,7 +259,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       _ExploreTile(icon: Icons.home_outlined, label: 'Home essentials', onTap: () => _browseType('retail')),
     ]),
     const SizedBox(height: 14),
-    if (selectedAddress == null) TextButton.icon(onPressed: () => context.push('/sign-in'), icon: const Icon(Icons.lock_outline), label: const Text('Sign in for saved addresses and orders')),
+    if (selectedAddress == null) TextButton.icon(onPressed: () async { await context.push(signedIn ? '/account' : '/sign-in'); if (mounted) await _load(); }, icon: Icon(signedIn ? Icons.add_location_alt_outlined : Icons.lock_outline), label: Text(signedIn ? 'Add a saved delivery address' : 'Sign in for saved addresses and orders')),
   ]));
 }
 
@@ -337,11 +355,12 @@ class BranchScreen extends ConsumerStatefulWidget {
   @override ConsumerState<BranchScreen> createState() => _BranchScreenState();
 }
 class _BranchScreenState extends ConsumerState<BranchScreen> {
+  Map<String, dynamic>? compliance;
   bool loading = true; String? error; String branchName = 'Merchant menu', merchantType = 'food'; List<Map<String, dynamic>> products = [];
   @override void initState() { super.initState(); _load(); }
   Future<void> _load() async {
     if (!await _signedIn()) { if (mounted) setState(() { loading = false; error = 'Sign in to load current products and prices.'; }); return; }
-    try { final r = await ref.read(transportProvider).get('/api/v1/catalog/products', queryParameters: {'branch_id': widget.id, 'limit': 50}); if (mounted) setState(() { products = _items(r.data); if (products.isNotEmpty) { branchName = products.first['branch_name']?.toString() ?? branchName; merchantType = products.first['merchant_type']?.toString() ?? merchantType; } loading = false; error = null; }); }
+    try { final summary = await ref.read(transportProvider).get('/api/v1/compliance/restaurant/${widget.id}/public'); compliance = Map<String, dynamic>.from(summary.data as Map); final r = await ref.read(transportProvider).get('/api/v1/catalog/products', queryParameters: {'branch_id': widget.id, 'limit': 50}); if (mounted) setState(() { products = _items(r.data); if (products.isNotEmpty) { branchName = products.first['branch_name']?.toString() ?? branchName; merchantType = products.first['merchant_type']?.toString() ?? merchantType; } loading = false; error = null; }); }
     catch (e) { if (mounted) setState(() { loading = false; error = _message(e); }); }
   }
   Future<void> _add(Map<String, dynamic> product) async {
@@ -357,40 +376,27 @@ class _BranchScreenState extends ConsumerState<BranchScreen> {
         cartIdStore.value = cartId;
       }
       final windows = _items((await dio.get('/api/v1/merchants/branches/${widget.id}/windows?limit=30')).data);
+      windows.sort((a, b) => DateTime.parse('${a['starts_at']}').compareTo(DateTime.parse('${b['starts_at']}')));
       if (windows.isEmpty) throw Exception('This merchant has no future delivery windows configured.');
       final addresses = _items((await dio.get('/api/v1/addresses?limit=50')).data);
       final lastMethod = await tokenStore.readValue('qb_last_delivery_method');
       final lastAddressId = await tokenStore.readValue('qb_home_address');
       final lastWindowId = await tokenStore.readValue('qb_last_window_${widget.id}');
-      final savedWindow = windows.where((w) => w['id'] == lastWindowId).firstOrNull;
-      final savedAddress = addresses.where((a) => a['id'] == lastAddressId).firstOrNull;
-      final savedMethod = lastMethod == 'courier' && savedAddress != null ? 'courier' : lastMethod == 'pickup' ? 'pickup' : null;
-      if (savedWindow != null && savedMethod != null) {
-        await dio.post('/api/v1/carts/$cartId/items', data: {
-          'branch_id': widget.id,
-          'variant_id': product['variant_id'],
-          'quantity': 1,
-          'window_id': savedWindow['id'],
-          'delivery_method': savedMethod,
-          if (savedMethod == 'courier') 'address_id': savedAddress!['id'],
-        });
-        await _refreshCartCount(dio);
-        if (mounted) _snack(context, '${product['name']} added to your cart.');
-        return;
-      }
       if (!mounted) return;
+      String method = addresses.isNotEmpty && lastMethod == 'courier' ? 'courier' : 'pickup';
+      String? addressId = addresses.isEmpty ? null : addresses.firstWhere((a) => a['id'] == lastAddressId, orElse: () => addresses.first)['id'] as String;
+      String windowId = windows.firstWhere((w) => w['id'] == lastWindowId, orElse: () => windows.first)['id'] as String;
+      String preparationNotes = '';
       final chosen = await showModalBottomSheet<Map<String, dynamic>>(context: context, useRootNavigator: true, showDragHandle: true, builder: (ctx) {
-        String method = addresses.isNotEmpty && lastMethod == 'courier' ? 'courier' : 'pickup';
-        String? addressId = addresses.isEmpty ? null : addresses.firstWhere((a) => a['id'] == lastAddressId, orElse: () => addresses.first)['id'] as String;
-        String windowId = windows.firstWhere((w) => w['id'] == lastWindowId, orElse: () => windows.first)['id'] as String;
         return StatefulBuilder(builder: (ctx, update) => SafeArea(child: ListView(padding: const EdgeInsets.all(16), shrinkWrap: true, children: [
           const Text('Choose a delivery option', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 18)),
           RadioListTile<String>(value: 'pickup', groupValue: method, onChanged: (v) => update(() => method = v!), title: const Text('Pickup'), subtitle: const Text('Collect from the merchant')),
           if (addresses.isNotEmpty) RadioListTile<String>(value: 'courier', groupValue: method, onChanged: (v) => update(() => method = v!), title: const Text('Courier delivery'), subtitle: const Text('Serviceability is checked at checkout')),
           if (method == 'courier') ...addresses.map((a) => RadioListTile<String>(value: a['id'] as String, groupValue: addressId, onChanged: (v) => update(() => addressId = v), title: Text('${a['label']}'), subtitle: Text('${a['address_text']}'))),
           const SizedBox(height: 8), const Text('Select a future merchant window', style: TextStyle(fontWeight: FontWeight.w700)),
-          ...windows.map((w) => RadioListTile<String>(value: w['id'] as String, groupValue: windowId, onChanged: (v) => update(() => windowId = v!), title: Text('${w['starts_at']}'), subtitle: Text('Ends ${w['ends_at']}'))),
-          FilledButton(onPressed: method == 'courier' && addressId == null ? null : () => Navigator.pop(ctx, {'window_id': windowId, 'delivery_method': method, 'address_id': method == 'courier' ? addressId : null}), child: const Text('Add to cart')),
+          ...windows.map((w) => RadioListTile<String>(value: w['id'] as String, groupValue: windowId, onChanged: (v) => update(() => windowId = v!), title: Text(_windowLabel(context, w['starts_at'], w['ends_at'])), subtitle: const Text('Local time'))),
+          TextField(maxLength: 500, maxLines: 2, decoration: const InputDecoration(labelText: 'Preparation instructions for this item'), onChanged: (value) => preparationNotes = value),
+          FilledButton(onPressed: method == 'courier' && addressId == null ? null : () => Navigator.pop(ctx, {'window_id': windowId, 'delivery_method': method, 'address_id': method == 'courier' ? addressId : null, 'preparation_notes': preparationNotes.trim()}), child: const Text('Add to cart')),
         ])));
       });
       if (chosen == null) return;
@@ -405,6 +411,16 @@ class _BranchScreenState extends ConsumerState<BranchScreen> {
   @override Widget build(BuildContext context) => Column(children: [
     Expanded(child: ListView(padding: const EdgeInsets.all(16), children: [
     _PageHeader(title: branchName, subtitle: 'Current catalogue · prices checked again at checkout'),
+    if (compliance?['available'] == true) Card(child: ExpansionTile(
+      leading: const Icon(Icons.verified_outlined),
+      title: Text('FSSAI ${compliance!['fssai_number']}'),
+      subtitle: Text('${compliance!['fssai_authorisation_type'] ?? ''} · ${compliance!['fssai_perpetual'] == true ? 'Perpetual validity' : 'Valid until ${compliance!['fssai_expires_on'] ?? 'See certificate'}'}'),
+      children: [ListTile(
+        title: Text('${compliance!['fssai_holder_name'] ?? compliance!['legal_name']}'),
+        subtitle: Text('Issuing authority: ${compliance!['fssai_issuing_authority'] ?? ''}\nIssue date: ${compliance!['fssai_issued_on'] ?? ''}\nLicensed premises: ${compliance!['fssai_premises_address'] ?? compliance!['operating_address']}\nFood activities: ${compliance!['fssai_activities'] ?? ''}\nReviewed by Quickbuddy: ${compliance!['fssai_verified_on'] ?? ''}\nCustomer care: ${compliance!['customer_care_phone']} · ${compliance!['customer_care_email']}\nGrievance: ${compliance!['grievance_contact']}\nRefunds: ${compliance!['refund_terms']}'),
+      )],
+    )),
+    if (compliance?['applicable'] == true && compliance?['available'] != true) const _InfoCard(text: 'This restaurant is awaiting current compliance approval. Ordering is paused.'),
     if (products.isNotEmpty) ClipRRect(borderRadius: BorderRadius.circular(14), child: Image.asset('packages/flutter_design_system/assets/images/${_branchImage({'merchant_type': merchantType})}.webp', height: 124, width: double.infinity, fit: BoxFit.cover)),
     if (products.isNotEmpty) const SizedBox(height: 10),
     const SizedBox(height: 10),
@@ -416,7 +432,7 @@ class _BranchScreenState extends ConsumerState<BranchScreen> {
     ))),
     OutlinedButton.icon(onPressed: () => context.push('/cart'), icon: const Icon(Icons.shopping_bag_outlined), label: const Text('View cart')),
     ])),
-    ValueListenableBuilder<int>(valueListenable: cartCountStore, builder: (context, count, _) => count == 0 ? const SizedBox.shrink() : _CartSummaryBar(count: count, onTap: () => context.push('/checkout/address-payment'))),
+    ValueListenableBuilder<int>(valueListenable: cartCountStore, builder: (context, count, _) => count == 0 ? const SizedBox.shrink() : _CartSummaryBar(count: count, onTap: () => context.push('/cart'))),
   ]);
 }
 
@@ -478,7 +494,7 @@ class CartScreen extends ConsumerStatefulWidget {
   @override ConsumerState<CartScreen> createState() => _CartScreenState();
 }
 class _CartScreenState extends ConsumerState<CartScreen> {
-  bool loading = true, editing = false; String? error, cartId; List<Map<String, dynamic>> lines = []; int version = 1;
+  bool loading = true, editing = false, quantityUpdating = false; String? error, cartId; List<Map<String, dynamic>> lines = []; int version = 1;
   @override void initState() { super.initState(); _load(); }
   Future<void> _load() async {
     if (!await _signedIn()) { if (mounted) setState(() { loading = false; error = 'Sign in to access your saved cart.'; }); return; }
@@ -500,20 +516,42 @@ class _CartScreenState extends ConsumerState<CartScreen> {
     catch (e) { if (mounted) _snack(context, _message(e)); }
     finally { if (mounted) setState(() => editing = false); }
   }
+  final _quantityChanges = <({String itemId, int delta})>[];
   Future<void> _changeQuantity(Map<String, dynamic> item, int delta) async {
+    if (editing && !quantityUpdating) return;
+    _quantityChanges.add((itemId: item['id'].toString(), delta: delta));
     if (editing) return;
-    final next = (num.parse('${item['quantity']}').toDouble() + delta);
-    if (next <= 0) { await _remove(item); return; }
-    setState(() => editing = true);
+    setState(() { editing = true; quantityUpdating = true; });
     try {
-      final r = await ref.read(transportProvider).patch('/api/v1/carts/$cartId/items/${item['id']}', data: {'quantity': next, 'expected_version': version});
-      version = r.data['version'] as int? ?? version + 1;
+      // Serialize every tap against the latest server quantity and cart version.
+      // Keeping the controls enabled lets rapid taps enter this queue.
+      while (_quantityChanges.isNotEmpty && mounted) {
+        final change = _quantityChanges.removeAt(0);
+        final matches = lines.where((line) => line['id'].toString() == change.itemId);
+        if (matches.isEmpty) continue;
+        final next = num.parse('${matches.first['quantity']}').toDouble() + change.delta;
+        final api = ref.read(transportProvider);
+        if (next <= 0) {
+          await api.delete('/api/v1/carts/$cartId/items/${change.itemId}');
+        } else {
+          final response = await api.patch('/api/v1/carts/$cartId/items/${change.itemId}',
+            data: {'quantity': next, 'expected_version': version});
+          version = response.data['version'] as int? ?? version + 1;
+        }
+        await _load();
+        if (error != null) throw StateError(error!);
+      }
+    } catch (e) {
+      _quantityChanges.clear();
+      if (mounted) _snack(context, 'Cart update stopped: ${_message(e)}');
       await _load();
-    } catch (e) { if (mounted) _snack(context, _message(e)); await _load(); }
-    finally { if (mounted) setState(() => editing = false); }
+    } finally {
+      if (mounted) setState(() { editing = false; quantityUpdating = false; });
+    }
   }
   @override Widget build(BuildContext context) => ListView(padding: const EdgeInsets.all(16), children: [
     _PageHeader(title: 'Your cart', subtitle: 'Items can come from multiple merchants'),
+    if (editing) const LinearProgressIndicator(semanticsLabel: 'Updating cart'),
     if (loading) const Center(child: CircularProgressIndicator()) else if (error != null) _InfoCard(text: error!, action: TextButton(onPressed: error!.startsWith('Sign in') ? () => context.push('/sign-in').then((_) => _load()) : _load, child: Text(error!.startsWith('Sign in') ? 'Sign in' : 'Retry'))) else if (lines.isEmpty) const _InfoCard(text: 'Your cart is empty. Browse merchants to add an item.') else ...[
       ..._groupedLines().entries.map((group) => Card(child: ExpansionTile(
         initiallyExpanded: true,
@@ -523,10 +561,10 @@ class _CartScreenState extends ConsumerState<CartScreen> {
           dense: true,
           leading: const Icon(Icons.shopping_bag_outlined, color: QuickbuddyColors.orange),
           title: Text('${line['product_name'] ?? 'Product'} · ${line['variant_name'] ?? ''}', maxLines: 1, overflow: TextOverflow.ellipsis),
-          subtitle: Text('Qty ${line['quantity']}'),
+          subtitle: Text('Qty ${line['quantity']}${(line['preparation_notes'] ?? '').toString().isEmpty ? '' : '\n${line['preparation_notes']}'}'),
           trailing: SizedBox(width: 144, child: Row(mainAxisAlignment: MainAxisAlignment.end, children: [
-            IconButton(tooltip: 'Decrease quantity', onPressed: editing ? null : () => _changeQuantity(line, -1), icon: const Icon(Icons.remove_circle_outline, size: 20)),
-            IconButton(tooltip: 'Increase quantity', onPressed: editing ? null : () => _changeQuantity(line, 1), icon: const Icon(Icons.add_circle_outline, color: QuickbuddyColors.orange, size: 20)),
+            IconButton(tooltip: 'Decrease quantity', onPressed: editing && !quantityUpdating ? null : () => _changeQuantity(line, -1), icon: const Icon(Icons.remove_circle_outline, size: 20)),
+            IconButton(tooltip: 'Increase quantity', onPressed: editing && !quantityUpdating ? null : () => _changeQuantity(line, 1), icon: const Icon(Icons.add_circle_outline, color: QuickbuddyColors.orange, size: 20)),
             IconButton(tooltip: 'Remove item', onPressed: editing ? null : () => _remove(line), icon: const Icon(Icons.delete_outline, size: 20)),
           ])),
         )).toList(),
@@ -549,9 +587,19 @@ class CheckoutScreen extends ConsumerStatefulWidget {
 }
 class _CheckoutScreenState extends ConsumerState<CheckoutScreen> {
   bool loading = true, submitting = false; String? error, cartId; Map<String, dynamic>? quote, paymentConfiguration, paymentIntent; List<Map<String, dynamic>> lines = [];
-  late final Razorpay razorpay;
-  @override void initState() { super.initState(); razorpay = Razorpay(); razorpay.on(Razorpay.EVENT_PAYMENT_SUCCESS, _paymentSuccess); razorpay.on(Razorpay.EVENT_PAYMENT_ERROR, _paymentFailure); razorpay.on(Razorpay.EVENT_EXTERNAL_WALLET, _externalWallet); _quote(); }
-  @override void dispose() { razorpay.clear(); super.dispose(); }
+  Razorpay? razorpay;
+  @override void initState() {
+    super.initState();
+    if (!kIsWeb) {
+      final gateway = Razorpay();
+      razorpay = gateway;
+      gateway.on(Razorpay.EVENT_PAYMENT_SUCCESS, _paymentSuccess);
+      gateway.on(Razorpay.EVENT_PAYMENT_ERROR, _paymentFailure);
+      gateway.on(Razorpay.EVENT_EXTERNAL_WALLET, _externalWallet);
+    }
+    _quote();
+  }
+  @override void dispose() { razorpay?.clear(); super.dispose(); }
   Future<void> _quote() async {
     try {
       if (!await _signedIn()) { if (mounted) setState(() { loading = false; error = 'Sign in before checkout.'; }); return; }
@@ -559,7 +607,11 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> {
       if (cartId == null) throw Exception('Your cart is empty.');
       final r = await ref.read(transportProvider).post('/api/v1/carts/$cartId/quote');
       Map<String, dynamic>? config;
-      try { config = Map<String, dynamic>.from((await ref.read(transportProvider).get('/api/v1/payments/configuration')).data); } catch (_) { config = null; }
+      try {
+        config = Map<String, dynamic>.from((await ref.read(transportProvider).get('/api/v1/payments/configuration')).data);
+        // This SDK has no web implementation. Sandbox checkout remains available.
+        if (kIsWeb) config['online_payment_available'] = false;
+      } catch (_) { config = null; }
       if (mounted) setState(() { quote = Map<String, dynamic>.from(r.data); lines = _items({'items': r.data['lines']}); paymentConfiguration = config; loading = false; error = null; });
     } catch (e) { if (mounted) setState(() { loading = false; error = _message(e); }); }
   }
@@ -614,7 +666,12 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> {
   }
   String? pendingOrderId;
   void _openRazorpay(Map<String, dynamic> intent) {
-    razorpay.open({'key': intent['key_id'], 'amount': intent['amount_minor'], 'currency': intent['currency'], 'order_id': intent['provider_order_id'], 'name': 'Quickbuddy', 'description': 'Order payment', 'retry': {'enabled': true, 'max_count': 2}});
+    final gateway = razorpay;
+    if (gateway == null) {
+      _snack(context, 'Online payment is unavailable in this web build.');
+      return;
+    }
+    gateway.open({'key': intent['key_id'], 'amount': intent['amount_minor'], 'currency': intent['currency'], 'order_id': intent['provider_order_id'], 'name': 'Quickbuddy', 'description': 'Order payment', 'retry': {'enabled': true, 'max_count': 2}});
   }
   Future<void> _paymentSuccess(PaymentSuccessResponse response) async {
     final providerOrderId = response.orderId ?? paymentIntent?['provider_order_id']?.toString();
@@ -638,11 +695,12 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> {
         title: Text(group.value.first['branch_name']?.toString() ?? 'Merchant delivery', style: const TextStyle(fontWeight: FontWeight.w700)),
         subtitle: Text('${group.value.length} item${group.value.length == 1 ? '' : 's'} · ${group.value.first['delivery_method']} · ${_windowLabel(context, group.value.first['window_starts_at'], group.value.first['window_ends_at'])}'),
         children: [
-          ...group.value.map((line) => ListTile(dense: true, contentPadding: const EdgeInsets.symmetric(horizontal: 14), title: Text('${line['product_name']} · ${line['variant_name']}'), subtitle: Text('Qty ${line['quantity']} · ${line['currency']} ${line['unit_price']} each'), trailing: Text('${line['currency']} ${line['total']}'))),
+          ...group.value.map((line) => ListTile(dense: true, contentPadding: const EdgeInsets.symmetric(horizontal: 14), title: Text('${line['product_name']} · ${line['variant_name']}'), subtitle: Text('Qty ${line['quantity']} · ${line['currency']} ${line['unit_price']} each${(line['preparation_notes'] ?? '').toString().isEmpty ? '' : '\n${line['preparation_notes']}'}'), trailing: Text('${line['currency']} ${line['total']}'))),
           _PriceLine('Merchant subtotal', '${group.value.first['currency']} ${group.value.fold<num>(0, (sum, line) => sum + num.parse('${line['total']}')).toStringAsFixed(2)}'),
         ],
       ))),
       const Divider(),
+      if (quote!['breakdown'] is Map) _PriceLine('Delivery fee', '${quote!['currency']} ${quote!['breakdown']['delivery']}'),
       _PriceLine('Server quoted total', '${quote!['currency']} ${quote!['total']}', bold: true),
       Text('Quote expires ${quote!['expires_at']}', style: const TextStyle(color: QuickbuddyColors.muted, fontSize: 11)),
       const SizedBox(height: 8),
@@ -666,7 +724,41 @@ class OrdersScreen extends ConsumerStatefulWidget {
 }
 class _OrdersScreenState extends ConsumerState<OrdersScreen> {
   bool loading = true; String? error; List<Map<String, dynamic>> orders = [];
+  String? viewingItems;
   @override void initState() { super.initState(); _load(); }
+  Future<void> _showOrderedItems(String orderId) async {
+    if (viewingItems != null) return;
+    setState(() => viewingItems = orderId);
+    try {
+      final api = ref.read(transportProvider);
+      final ordered = <Map<String, dynamic>>[];
+      String? cursor;
+      do {
+        final response = await api.get('/api/v1/orders/$orderId/items', queryParameters: {'limit': 100, if (cursor != null) 'cursor': cursor});
+        ordered.addAll(_items(response.data));
+        cursor = response.data['next_cursor'] as String?;
+      } while (cursor != null);
+      if (!mounted) return;
+      await showModalBottomSheet<void>(context: context, isScrollControlled: true, builder: (ctx) => SafeArea(child: SizedBox(
+        height: MediaQuery.sizeOf(ctx).height * .8,
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Padding(padding: const EdgeInsets.all(16), child: Text('Ordered items\n$orderId', style: const TextStyle(fontWeight: FontWeight.w700))),
+          const Padding(padding: EdgeInsets.symmetric(horizontal: 16), child: Text('Selections and prices saved with this order.')),
+          Expanded(child: ListView(padding: const EdgeInsets.all(16), children: ordered.map((line) => Card(child: Padding(padding: const EdgeInsets.all(12), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text('${line['product_name']} · ${line['variant_name']}', style: const TextStyle(fontWeight: FontWeight.w700)),
+            Text('Qty ${line['quantity']} ${line['unit']} · ${line['currency']} ${line['unit_price']} each'),
+            if ((line['preparation_notes'] ?? '').toString().isNotEmpty) Text('Instructions: ${line['preparation_notes']}'),
+            ...(line['addons'] as List? ?? const []).map((extra) => Text('${extra['quantity']} × ${extra['name']} · ${line['currency']} ${extra['unit_price']} each')),
+            Text('Line total ${line['currency']} ${line['total']}'),
+          ])))).toList())),
+        ]),
+      )));
+    } catch (e) {
+      if (mounted) _snack(context, 'Could not load ordered items: ${_message(e)}');
+    } finally {
+      if (mounted) setState(() => viewingItems = null);
+    }
+  }
   Future<void> _load() async { if (!await _signedIn()) { if (mounted) setState(() { loading = false; error = 'Sign in to view order history.'; }); return; } try { final r = await ref.read(transportProvider).get('/api/v1/orders?limit=50'); if (mounted) setState(() { orders = _items(r.data); loading = false; error = null; }); } catch (e) { if (mounted) setState(() { loading = false; error = _message(e); }); } }
   Future<void> _reorder(String orderId) async {
     try {
@@ -716,29 +808,30 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
       var submitted = 0;
       for (final item in items.where((row) => row['rating'] == null)) {
         if (!mounted) return;
-        var rating = 0;
-        final selected = await showDialog<int>(context: context, builder: (dialogContext) => StatefulBuilder(
-          builder: (dialogContext, update) => AlertDialog(
-            title: Text('Rate ${item['product_name']}'),
-            content: Row(mainAxisSize: MainAxisSize.min, children: List.generate(5, (index) => IconButton(
-              tooltip: '${index + 1} stars',
-              onPressed: () => update(() => rating = index + 1),
-              icon: Icon(index < rating ? Icons.star : Icons.star_border, color: QuickbuddyColors.orange),
-            ))),
-            actions: [
-              TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('Skip')),
-              FilledButton(onPressed: rating == 0 ? null : () => Navigator.pop(dialogContext, rating), child: const Text('Submit')),
-            ],
-          ),
-        ));
-        if (selected == null) continue;
-        await api.post('/api/v1/order-items/${item['id']}/review', data: {'rating': selected});
+        final feedback = await _feedbackDialog(context, 'Rate ${item['product_name']}');
+        if (feedback == null) continue;
+        await api.post('/api/v1/order-items/${item['id']}/review', data: feedback);
         submitted++;
       }
       if (mounted) _snack(context, submitted == 0 ? 'No unrated delivered items.' : 'Thanks for rating $submitted item${submitted == 1 ? '' : 's'}.');
     } catch (e) {
       if (mounted) _snack(context, _message(e));
     }
+  }
+  Future<void> _reviewPartner(String orderId) async {
+    try {
+      final api = ref.read(transportProvider);
+      final deliveries = _items((await api.get('/api/v1/orders/$orderId/reviewable-deliveries')).data);
+      final pending = deliveries.where((r) => r['rating'] == null).toList();
+      if (pending.isEmpty && mounted) { _snack(context, 'No unrated completed deliveries.'); }
+      for (final delivery in pending) {
+        if (!mounted) return;
+        final feedback = await _feedbackDialog(context, 'Rate delivery partner');
+        if (feedback == null) continue;
+        await api.post('/api/v1/deliveries/${delivery['id']}/review', data: feedback);
+        if (mounted) _snack(context, 'Thanks for reviewing your delivery partner.');
+      }
+    } catch (e) { if (mounted) _snack(context, _message(e)); }
   }
   @override Widget build(BuildContext context) => ListView(padding: const EdgeInsets.all(16), children: [
     const _PageHeader(title: 'Your orders', subtitle: 'Order history from your account'),
@@ -747,7 +840,9 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
     else if (orders.isEmpty) const _InfoCard(text: 'No orders yet. Your confirmed orders will appear here.')
     else ...orders.map((o) => Card(child: Column(children: [
       ListTile(leading: const Icon(Icons.receipt_long, color: QuickbuddyColors.violet), title: Text('Order ${o['id']}'), subtitle: Text('${o['status']} · ${o['currency']} ${o['total']}'), trailing: const Icon(Icons.chevron_right), onTap: () => context.push('/orders/${o['id']}/tracking')),
-      if (o['status'] == 'completed') Align(alignment: Alignment.centerRight, child: TextButton.icon(onPressed: () => _reviewOrder(o['id'].toString()), icon: const Icon(Icons.star_outline, size: 17), label: const Text('Rate delivered items'))),
+      Align(alignment: Alignment.centerRight, child: TextButton.icon(onPressed: viewingItems == null ? () => _showOrderedItems(o['id'].toString()) : null, icon: const Icon(Icons.receipt_long_outlined), label: Text(viewingItems == o['id'] ? 'Loading items…' : 'View ordered items'))),
+      if (o['status'] == 'completed') Align(alignment: Alignment.centerRight, child: TextButton.icon(onPressed: () => _reviewPartner(o['id'].toString()), icon: const Icon(Icons.delivery_dining), label: const Text('Rate delivery partner'))),
+      if (o['status'] == 'completed') Align(alignment: Alignment.centerRight, child: TextButton.icon(onPressed: () => _reviewOrder(o['id'].toString()), icon: const Icon(Icons.star_outline, size: 17), label: const Text('Review food & restaurant'))),
       Align(alignment: Alignment.centerRight, child: TextButton.icon(onPressed: () => _reorder(o['id'].toString()), icon: const Icon(Icons.replay, size: 17), label: const Text('Add items again'))),
     ]))),
   ]);
@@ -758,26 +853,59 @@ class TrackingScreen extends ConsumerStatefulWidget {
   @override ConsumerState<TrackingScreen> createState() => _TrackingScreenState();
 }
 class _TrackingScreenState extends ConsumerState<TrackingScreen> with WidgetsBindingObserver {
+  String? acknowledging;
+  Future<void> _acknowledge(Map delivery) async {
+    if (acknowledging != null || error != null) return;
+    final requestedOrder = widget.orderId;
+    final received = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
+      title: const Text('Confirm receipt'),
+      content: const Text('Confirm only after you have received this order. This records your authenticated recipient acknowledgment.'),
+      actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Not yet')),
+        FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('I received this order'))],
+    ));
+    if (received != true || !mounted || widget.orderId != requestedOrder) return;
+    setState(() => acknowledging = '${delivery['delivery_id']}');
+    try {
+      await ref.read(transportProvider).post('/api/v1/delivery-tasks/${delivery['delivery_id']}/acknowledge',
+        data: {'expected_version': delivery['version']});
+      await _load();
+      if (mounted) _snack(context, 'Receipt confirmed. Delivery status has been refreshed.');
+    } catch (e) { if (mounted) _snack(context, _message(e)); await _load(); }
+    finally { if (mounted) setState(() => acknowledging = null); }
+  }
   bool foreground = true;
   @override void didChangeAppLifecycleState(AppLifecycleState state) { foreground = state == AppLifecycleState.resumed; if (foreground) _load(); }
   Timer? timer; bool loading = true, polling = false; String? error; Map<String, dynamic>? tracking;
+  int trackingGeneration = 0;
   @override void initState() { super.initState(); WidgetsBinding.instance.addObserver(this); _load(); timer = Timer.periodic(const Duration(seconds: 5), (_) { if (foreground) _load(); }); }
+  @override void didUpdateWidget(covariant TrackingScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.orderId != widget.orderId) {
+      trackingGeneration++;
+      tracking = null; error = null; acknowledging = null; loading = true; polling = false;
+      _load();
+    }
+  }
   @override void dispose() { timer?.cancel(); WidgetsBinding.instance.removeObserver(this); super.dispose(); }
   Future<void> _load() async {
     if (polling) return;
+    final generation = trackingGeneration;
     polling = true;
     try {
       final r = await ref.read(transportProvider).get('/api/v1/orders/${widget.orderId}/tracking');
-      if (mounted) setState(() { tracking = Map<String, dynamic>.from(r.data); loading = false; error = null; });
-    } catch (e) { if (mounted) setState(() { loading = false; error = _message(e); }); }
-    finally { polling = false; }
+      if (mounted && generation == trackingGeneration) setState(() { tracking = Map<String, dynamic>.from(r.data); loading = false; error = null; });
+    } catch (e) { if (mounted && generation == trackingGeneration) setState(() {
+      if (e is DioException && const {401, 403, 404}.contains(e.response?.statusCode)) tracking = null;
+      loading = false; error = _message(e);
+    }); }
+    finally { if (generation == trackingGeneration) polling = false; }
   }
   @override Widget build(BuildContext context) => ListView(padding: const EdgeInsets.all(16), children: [
     _PageHeader(title: 'Order tracking', subtitle: 'Each merchant delivery updates separately', action: TextButton(onPressed: () => context.go('/account'), child: const Text('Help'))),
     if (loading) const Center(child: CircularProgressIndicator()) else if (error != null) _InfoCard(text: error!, action: TextButton(onPressed: _load, child: const Text('Reconnect'))),
     if (tracking != null) ...[
       if (error != null) const QbStatusChip('Showing last known snapshot', tone: 'warning'),
-      if (tracking!['deliveries'] is List) ...(tracking!['deliveries'] as List).whereType<Map>().map((d) => Card(child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [if (d['pilot_location'] is Map) DeliveryPartnerMap(location: Map<String, dynamic>.from(d['pilot_location'])), ListTile(leading: const Icon(Icons.local_shipping_outlined, color: QuickbuddyColors.violet), title: Text('Delivery · ${d['status']}'), subtitle: Text('${d['delivery_method']}${d['pilot_location'] == null ? ' · Location unavailable' : ' · Updated ${d['pilot_location']['observed_at']}'}')), if (const {'assigned', 'picked_up'}.contains(d['status'])) Padding(padding: const EdgeInsets.fromLTRB(12, 0, 12, 12), child: DeliveryCallButton(controller: deliveryCalls, deliveryId: '${d['delivery_id']}', label: 'Call delivery partner'))]))),
+      if (tracking!['deliveries'] is List) ...(tracking!['deliveries'] as List).whereType<Map>().map((d) => Card(child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [if (d['pilot_location'] is Map) DeliveryPartnerMap(location: Map<String, dynamic>.from(d['pilot_location'])), ListTile(leading: const Icon(Icons.local_shipping_outlined, color: QuickbuddyColors.violet), title: Text('Delivery · ${d['status']}'), subtitle: Text('Restaurant: ${d['merchant_status'] ?? 'unavailable'} · ${d['delivery_method']}${d['pilot_location'] == null ? ' · Location unavailable' : ' · ${d['pilot_location']['source'] == 'test_injected' ? 'Synthetic GPS' : 'Device GPS'} ${d['pilot_location']['latitude']}, ${d['pilot_location']['longitude']} · Updated ${d['pilot_location']['observed_at']}'}')), if (d['status'] == 'picked_up' || (d['delivery_method'] == 'pickup' && d['merchant_status'] == 'ready' && d['status'] == 'unassigned')) Padding(padding: const EdgeInsets.all(12), child: FilledButton.icon(onPressed: acknowledging != null || error != null ? null : () => _acknowledge(d), icon: const Icon(Icons.verified_outlined), label: Text(acknowledging == d['delivery_id'] ? 'Confirming receipt…' : 'Confirm order received'))), if (const {'assigned', 'picked_up'}.contains(d['status'])) Padding(padding: const EdgeInsets.fromLTRB(12, 0, 12, 12), child: DeliveryCallButton(controller: deliveryCalls, deliveryId: '${d['delivery_id']}', label: 'Call delivery partner'))]))),
       Text('Snapshot refreshed ${tracking!['generated_at'] ?? ''}', style: const TextStyle(fontSize: 10, color: QuickbuddyColors.muted)),
       const SizedBox(height: 6),
       const QbPreviewNotice(message: 'Live location refreshes every 5 seconds while this screen is open. Only fresh, consented partner positions are shown. No route or ETA is estimated.'),
@@ -849,6 +977,7 @@ class _AccountScreenState extends ConsumerState<AccountScreen> {
   Future<void> _load() async { signedIn = await _signedIn(); if (!signedIn) { if (mounted) setState(() { loading = false; }); return; } try { final api = ref.read(transportProvider); final results = await Future.wait([api.get('/api/v1/addresses?limit=50'), api.get('/api/v1/me/support/tickets?limit=50')]); if (mounted) setState(() { addresses = _items(results[0].data); tickets = _items(results[1].data); loading = false; error = null; }); } catch (e) { if (mounted) setState(() { loading = false; error = _message(e); }); } }
   Future<void> _signOut() async {
     await deliveryCalls.hangUp();
+    await customerPush.signOut();
     try {
       final refresh = await tokenStore.refreshToken();
       if (refresh != null) await ref.read(transportProvider).post('/api/v1/auth/logout', data: {'refresh_token': refresh});
@@ -872,6 +1001,7 @@ class _AccountScreenState extends ConsumerState<AccountScreen> {
       const QbSectionTitle('My support requests'),
       ...tickets.map((ticket) => ListTile(leading: const Icon(Icons.chat_bubble_outline), title: Text(ticket['subject']?.toString() ?? 'Support request'), subtitle: Text('Status: ${ticket['status']}'), trailing: const Icon(Icons.chevron_right), onTap: () => _showTicket(ticket))),
     ],
+    ListTile(leading: const Icon(Icons.notifications_outlined), title: const Text('Notifications'), subtitle: const Text('Offers, greetings and order updates'), trailing: const Icon(Icons.chevron_right), onTap: () => context.push('/notifications')),
     const ListTile(leading: Icon(Icons.star_border), title: Text('Ratings and reviews'), subtitle: Text('Rate delivered items from completed orders')),
     const ListTile(leading: Icon(Icons.favorite_border), title: Text('Favorites'), subtitle: Text('Favorites API is not configured')),
     OutlinedButton.icon(onPressed: _signOut, icon: const Icon(Icons.logout), label: const Text('Sign out')),
@@ -965,6 +1095,7 @@ class _SignInScreenState extends ConsumerState<SignInScreen> {
       }
       final response = await dio.post('/api/v1/auth/login', data: {'email': email.text.trim(), 'password': password.text});
       await tokenStore.saveTokens(response.data['access_token'] as String, response.data['refresh_token'] as String);
+      unawaited(customerPush.enable());
       if (mounted) { context.pop(); }
     } catch (e) { if (mounted) _snack(context, _message(e)); }
     finally { if (mounted) setState(() => busy = false); }
@@ -1004,3 +1135,128 @@ class OnboardingScreen extends StatelessWidget {
 class _PageHeader extends StatelessWidget { const _PageHeader({required this.title, required this.subtitle, this.action}); final String title, subtitle; final Widget? action; @override Widget build(BuildContext context) => Padding(padding: const EdgeInsets.only(bottom: 14), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Row(children: [Expanded(child: Text(title, style: const TextStyle(fontSize: 21, fontWeight: FontWeight.w800, color: QuickbuddyColors.ink))), if (action != null) action!]), const SizedBox(height: 4), Text(subtitle, style: const TextStyle(fontSize: 12, color: QuickbuddyColors.muted))])); }
 class _InfoCard extends StatelessWidget { const _InfoCard({required this.text, this.action}); final String text; final Widget? action; @override Widget build(BuildContext context) => QbPanel(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text(text, style: const TextStyle(fontSize: 12, height: 1.45)), if (action != null) Align(alignment: Alignment.centerRight, child: action!)])); }
 class _PriceLine extends StatelessWidget { const _PriceLine(this.label, this.value, {this.bold = false}); final String label, value; final bool bold; @override Widget build(BuildContext context) => Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: Row(children: [Expanded(child: Text(label, style: TextStyle(fontWeight: bold ? FontWeight.w700 : FontWeight.normal))), Text(value, style: TextStyle(fontWeight: bold ? FontWeight.w800 : FontWeight.w600))])); }
+
+
+Future<Map<String, dynamic>?> _feedbackDialog(BuildContext context, String title) async {
+  var rating = 0;
+  var comment = '';
+  return showDialog<Map<String, dynamic>>(context: context, builder: (dialogContext) => StatefulBuilder(
+    builder: (dialogContext, update) => AlertDialog(
+      title: Text(title),
+      content: SizedBox(width: 320, child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
+        Wrap(children: List.generate(5, (index) => IconButton(
+          tooltip: '${index + 1} stars', onPressed: () => update(() => rating = index + 1),
+          icon: Icon(index < rating ? Icons.star : Icons.star_border, color: QuickbuddyColors.orange)))),
+        TextField(maxLength: 2000, maxLines: 3, onChanged: (value) => comment = value,
+          decoration: const InputDecoration(labelText: 'Review comment (optional)', hintText: 'Tell us about your experience')),
+        const Text('Only completed purchases can be reviewed.'),
+      ]))),
+      actions: [TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('Skip')),
+        FilledButton(onPressed: rating == 0 ? null : () => Navigator.pop(dialogContext, {'rating': rating, 'body': comment.trim()}), child: const Text('Submit'))],
+    )));
+}
+
+class RestaurantReviewsScreen extends ConsumerStatefulWidget {
+  const RestaurantReviewsScreen({super.key, required this.branchId});
+  final String branchId;
+  @override ConsumerState<RestaurantReviewsScreen> createState() => _RestaurantReviewsScreenState();
+}
+class _RestaurantReviewsScreenState extends ConsumerState<RestaurantReviewsScreen> {
+  List<Map<String, dynamic>> reviews = [];
+  String? error, nextCursor;
+  dynamic average;
+  int count = 0;
+  bool busy = false;
+  @override void initState() { super.initState(); _load(); }
+  Future<void> _load({bool more = false}) async {
+    if (busy) return;
+    setState(() { busy = true; error = null; });
+    try {
+      final response = await ref.read(transportProvider).get('/api/v1/merchants/branches/${widget.branchId}/reviews', queryParameters: {if (more && nextCursor != null) 'cursor': nextCursor});
+      if (mounted) setState(() { reviews = more ? [...reviews, ..._items(response.data)] : _items(response.data); average = response.data['average_rating']; count = response.data['review_count'] as int; nextCursor = response.data['next_cursor'] as String?; });
+    } catch (e) { if (mounted) setState(() => error = _message(e)); }
+    finally { if (mounted) setState(() => busy = false); }
+  }
+  @override Widget build(BuildContext context) => Scaffold(appBar: AppBar(title: const Text('Restaurant reviews')),
+    body: RefreshIndicator(onRefresh: _load, child: ListView(padding: const EdgeInsets.all(16), physics: const AlwaysScrollableScrollPhysics(), children: [
+      Text(average == null ? 'No ratings yet' : '${num.parse('$average').toStringAsFixed(1)} / 5 · $count reviews', style: Theme.of(context).textTheme.headlineSmall),
+      const Text('Ratings and comments from customers who ordered and received these items.'),
+      if (error != null) _InfoCard(text: error!, action: TextButton(onPressed: _load, child: const Text('Retry'))),
+      if (!busy && error == null && reviews.isEmpty) const _InfoCard(text: 'Be the first to review after your food is delivered.'),
+      for (final review in reviews) Card(child: ListTile(
+        title: Text('${review['rating']} ★ · ${review['product_name']}'),
+        subtitle: Text('Verified purchase · ${review['created_at']}\n${review['body'] ?? ''}'), isThreeLine: true)),
+      if (busy) const Center(child: CircularProgressIndicator()),
+      if (!busy && nextCursor != null) TextButton(onPressed: () => _load(more: true), child: const Text('Load more reviews')),
+    ])));
+}
+
+class NotificationsScreen extends ConsumerStatefulWidget {
+  const NotificationsScreen({super.key, this.initialCategory});
+  final String? initialCategory;
+  @override ConsumerState<NotificationsScreen> createState() => _NotificationsScreenState();
+}
+class _NotificationsScreenState extends ConsumerState<NotificationsScreen> with WidgetsBindingObserver {
+  Timer? timer;
+  bool busy = false;
+  String? category, error, nextCursor;
+  List<Map<String, dynamic>> rows = [];
+  Map<String, dynamic> unread = {};
+  static const categories = {'offers': 'Offers', 'greetings': 'Greetings', 'transactional': 'Transactional'};
+  @override void initState() { super.initState(); category = categories.containsKey(widget.initialCategory) ? widget.initialCategory : null; WidgetsBinding.instance.addObserver(this); _load(); _start(); }
+  @override void didUpdateWidget(covariant NotificationsScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.initialCategory != widget.initialCategory) {
+      category = categories.containsKey(widget.initialCategory) ? widget.initialCategory : null;
+      rows = []; nextCursor = null;
+      _load();
+    }
+  }
+  void _start() { timer?.cancel(); timer = Timer.periodic(const Duration(seconds: 5), (_) => _load()); }
+  @override void didChangeAppLifecycleState(AppLifecycleState state) { if (state == AppLifecycleState.resumed) { _load(); _start(); } else { timer?.cancel(); } }
+  @override void dispose() { timer?.cancel(); WidgetsBinding.instance.removeObserver(this); super.dispose(); }
+  Future<void> _load({bool more = false}) async {
+    if (busy) return;
+    final selected = category;
+    setState(() => busy = true);
+    try {
+      final response = await ref.read(transportProvider).get('/api/v1/notifications', queryParameters: {if (selected != null) 'category': selected, if (more && nextCursor != null) 'cursor': nextCursor});
+      if (mounted && selected == category) setState(() {
+        final loaded = _items(response.data);
+        rows = more ? [...rows, ...loaded] : loaded;
+        unread = Map<String, dynamic>.from(response.data['unread_counts'] as Map);
+        nextCursor = response.data['next_cursor'] as String?;
+        error = null;
+      });
+    } catch (e) { if (mounted) setState(() => error = _message(e)); }
+    finally { if (mounted) setState(() => busy = false); }
+  }
+  Future<void> _read(Map<String, dynamic> row) async {
+    try { await ref.read(transportProvider).post('/api/v1/notifications/${row['id']}/read'); await _load(); }
+    catch (e) { if (mounted) _snack(context, _message(e)); }
+  }
+  @override Widget build(BuildContext context) => RefreshIndicator(onRefresh: _load,
+    child: ListView(padding: const EdgeInsets.all(16), physics: const AlwaysScrollableScrollPhysics(), children: [
+      const _PageHeader(title: 'Notifications', subtitle: 'Refreshes every 5 seconds while open'),
+      ValueListenableBuilder<String>(valueListenable: customerPush.status, builder: (context, value, _) => ListTile(
+        leading: const Icon(Icons.notifications_active_outlined), title: Text(value),
+        subtitle: const Text('Receive alerts when Quickbuddy is closed.'),
+        trailing: TextButton(onPressed: customerPush.enable, child: const Text('Enable notifications')))),
+      Wrap(spacing: 8, children: [
+        ChoiceChip(label: const Text('All'), selected: category == null, onSelected: busy ? null : (_) { setState(() { category = null; rows = []; nextCursor = null; }); _load(); }),
+        for (final entry in categories.entries) ChoiceChip(label: Text('${entry.value} (${unread[entry.key] ?? 0})'), selected: category == entry.key,
+          onSelected: busy ? null : (_) { setState(() { category = entry.key; rows = []; nextCursor = null; }); _load(); }),
+      ]),
+      if (error != null) _InfoCard(text: error!, action: TextButton(onPressed: _load, child: const Text('Retry'))),
+      if (!busy && error == null && rows.isEmpty) const _InfoCard(text: 'You are all caught up. New notifications will appear here.'),
+      for (final row in rows) Card(child: ListTile(
+        leading: Icon(row['category'] == 'offers' ? Icons.local_offer_outlined : row['category'] == 'greetings' ? Icons.celebration_outlined : Icons.receipt_long_outlined, color: row['read_at'] == null ? QuickbuddyColors.orange : null),
+        title: Text('${row['title']}', style: TextStyle(fontWeight: row['read_at'] == null ? FontWeight.bold : FontWeight.normal)),
+        subtitle: Text('${row['body']}\n${row['created_at']}'),
+        trailing: row['read_at'] == null ? const Icon(Icons.circle, size: 8, color: QuickbuddyColors.orange) : const Icon(Icons.done, size: 16),
+        onTap: row['read_at'] == null ? () => _read(row) : null,
+      )),
+      if (busy) const Center(child: CircularProgressIndicator()),
+      if (!busy && nextCursor != null) TextButton(onPressed: () => _load(more: true), child: const Text('Older notifications')),
+    ]));
+}

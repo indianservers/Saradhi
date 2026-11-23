@@ -17,6 +17,11 @@ class Settings(BaseSettings):
     db_pool_size: int = Field(default=5, ge=1, le=100)
     db_max_overflow: int = Field(default=10, ge=0, le=100)
     redis_url: SecretStr = SecretStr("redis://127.0.0.1:6379/0")
+    compliance_encryption_key: SecretStr = SecretStr("")
+    push_enabled: bool = False
+    firebase_project_id: str = Field(default="", pattern=r"^([a-z][a-z0-9-]{4,61}[a-z0-9])?$")
+    firebase_service_account_path: str = ""
+    push_token_encryption_key: SecretStr = SecretStr("")
     metrics_enabled: bool = False
     cors_origins: list[str] = [
         "http://localhost:3000",
@@ -72,6 +77,22 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_config(self):
+        if self.compliance_encryption_key.get_secret_value():
+            from cryptography.fernet import Fernet
+
+            try:
+                Fernet(self.compliance_encryption_key.get_secret_value().encode())
+            except (ValueError, TypeError) as exc:
+                raise ValueError("COMPLIANCE_ENCRYPTION_KEY must be a valid Fernet key") from exc
+        if self.push_enabled:
+            from cryptography.fernet import Fernet
+
+            if not self.firebase_project_id or not self.firebase_service_account_path:
+                raise ValueError("Push requires Firebase project ID and service-account file path")
+            try:
+                Fernet(self.push_token_encryption_key.get_secret_value().encode())
+            except (ValueError, TypeError) as exc:
+                raise ValueError("Push requires a valid Fernet PUSH_TOKEN_ENCRYPTION_KEY") from exc
         if any(not url.startswith(("stun:", "stuns:")) for url in self.call_stun_urls):
             raise ValueError("CALL_STUN_URLS requires STUN URLs")
         if any(not url.startswith(("turn:", "turns:")) for url in self.call_turn_urls):
